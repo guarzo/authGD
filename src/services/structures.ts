@@ -229,6 +229,9 @@ export type RosterRow = {
   state: string;
   stateTimerEnd: Date | null;
   fuelExpires: Date | null;
+  fuelAlertSentLevel: "low" | "critical" | "out" | null;
+  fuelAlertPendingLevel: "low" | "critical" | "out" | null;
+  fuelAlertSentAt: Date | null;
   observedAt: Date;
   missingSince: Date | null;
 };
@@ -243,6 +246,9 @@ export async function getRoster(dbx: Dbx, corporationId: number): Promise<Roster
       state: structure.state,
       stateTimerEnd: structure.stateTimerEnd,
       fuelExpires: structure.fuelExpires,
+      fuelAlertSentLevel: structure.fuelAlertSentLevel,
+      fuelAlertPendingLevel: structure.fuelAlertPendingLevel,
+      fuelAlertSentAt: structure.fuelAlertSentAt,
       observedAt: structure.observedAt,
       missingSince: structure.missingSince,
     })

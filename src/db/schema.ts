@@ -95,6 +95,14 @@ export const structureAlertStatusEnum = pgEnum("structure_alert_status", [
   "abandoned",
 ]);
 export type StructureAlertStatus = (typeof structureAlertStatusEnum.enumValues)[number];
+
+export const structureFuelAlertLevelEnum = pgEnum("structure_fuel_alert_level", [
+  "low",
+  "critical",
+  "out",
+]);
+export type StructureFuelAlertLevel =
+  (typeof structureFuelAlertLevelEnum.enumValues)[number];
 export type AccessListReadStatus = (typeof accessListReadStatusEnum.enumValues)[number];
 
 /**
@@ -680,6 +688,9 @@ export const structure = pgTable("structure", {
   stateTimerStart: timestamp("state_timer_start", { withTimezone: true }),
   stateTimerEnd: timestamp("state_timer_end", { withTimezone: true }),
   fuelExpires: timestamp("fuel_expires", { withTimezone: true }),
+  fuelAlertSentLevel: structureFuelAlertLevelEnum("fuel_alert_sent_level"),
+  fuelAlertPendingLevel: structureFuelAlertLevelEnum("fuel_alert_pending_level"),
+  fuelAlertSentAt: timestamp("fuel_alert_sent_at", { withTimezone: true }),
   observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
   missingSince: timestamp("missing_since", { withTimezone: true }),
 });
