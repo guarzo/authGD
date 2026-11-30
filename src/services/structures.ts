@@ -1,4 +1,4 @@
-import { desc, eq } from "drizzle-orm";
+import { desc, eq, inArray } from "drizzle-orm";
 import type { Db, Dbx } from "@/db";
 import {
   account,
@@ -235,6 +235,24 @@ export type RosterRow = {
   observedAt: Date;
   missingSince: Date | null;
 };
+
+export async function getStructureFuelStatesForUpdate(dbx: Dbx, structureIds: number[]) {
+  if (structureIds.length === 0) return [];
+  return dbx
+    .select({
+      structureId: structure.structureId,
+      corporationId: structure.corporationId,
+      state: structure.state,
+      fuelExpires: structure.fuelExpires,
+      fuelAlertSentLevel: structure.fuelAlertSentLevel,
+      fuelAlertPendingLevel: structure.fuelAlertPendingLevel,
+      fuelAlertSentAt: structure.fuelAlertSentAt,
+      missingSince: structure.missingSince,
+    })
+    .from(structure)
+    .where(inArray(structure.structureId, structureIds))
+    .for("update");
+}
 
 export async function getRoster(dbx: Dbx, corporationId: number): Promise<RosterRow[]> {
   return dbx

@@ -1,14 +1,15 @@
 import { describe, expect, it, beforeAll, afterAll, beforeEach } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { setupTestDb, truncateAll } from "./helpers/db";
 import { testConfig } from "./helpers/config";
 import { seedAccount, seedCharacter } from "./helpers/seed";
-import { auditLog, character, structureEvent } from "@/db/schema";
+import { auditLog, character, structure, structureEvent } from "@/db/schema";
 import { NOTIFICATIONS_SCOPE, STRUCTURES_SCOPE } from "@/lib/esi/client";
 import {
   designateStructureHolder,
   findGrantableCharacter,
   getStructureHolder,
+  getStructureFuelStatesForUpdate,
   markSeeded,
   stillStructureHolder,
   toHolderView,
@@ -225,6 +226,53 @@ describe("findGrantableCharacter", () => {
       characterId: 90000001,
       corporationId: null,
     });
+  });
+});
+
+describe("getStructureFuelStatesForUpdate", () => {
+  it("blocks a concurrent delivery update until the roster transaction commits", async () => {
+    await ctx.db.insert(structure).values({
+      structureId: 1,
+      corporationId: 98000001,
+      typeId: 35832,
+      systemId: 30000142,
+      state: "online_deprecated",
+      fuelExpires: new Date("2026-12-01T00:00:00.000Z"),
+      observedAt: new Date(),
+      fuelAlertPendingLevel: "low",
+    });
+
+    let release!: () => void;
+    let locked!: () => void;
+    const releaseNow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const lockReady = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    const holder = ctx.db.transaction(async (tx) => {
+      await getStructureFuelStatesForUpdate(tx, [1]);
+      locked();
+      await releaseNow;
+    });
+    await lockReady;
+
+    let lockError: unknown;
+    try {
+      await ctx.db.transaction(async (tx) => {
+        await tx.execute(sql`set local lock_timeout = '100ms'`);
+        await tx
+          .update(structure)
+          .set({ fuelAlertSentLevel: "low", fuelAlertPendingLevel: null })
+          .where(eq(structure.structureId, 1));
+      });
+    } catch (error) {
+      lockError = error;
+    } finally {
+      release();
+      await holder;
+    }
+    expect(lockError).toMatchObject({ cause: { code: "55P03" } });
   });
 });
 

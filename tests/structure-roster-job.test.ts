@@ -95,7 +95,7 @@ function webhookFetch(posts: Array<Record<string, unknown>>, fail = false): type
     if (url.includes("login.eveonline.com")) {
       return okToken(input, init);
     }
-    posts.push({ raw: String(init?.body) });
+    posts.push({ raw: String(init?.body), at: Date.now() });
     return new Response(null, { status: fail ? 503 : 204 });
   };
   return fetchImpl;
@@ -232,9 +232,14 @@ describe("runStructuresJob", () => {
     const fuelExpires = new Date(Date.now() + 6 * 24 * 60 * 60_000);
     const esi = fakeEsi({ structures: [struct(1, { fuelExpires })] });
 
-    const first = await run(esi, webhookFetch(posts));
+    const first = await run(
+      esi,
+      webhookFetch(posts),
+      testConfig({ DISCORD_STRUCTURE_ROLE_ID: "123456789012345678" }),
+    );
     expect(first.counts).toMatchObject({ queued: 1, alerted: 1, failedPosts: 0 });
     expect(posts).toHaveLength(1);
+    expect(String(posts[0].raw)).not.toContain('"content"');
     expect((await getRoster(ctx.db, CORP))[0]).toMatchObject({
       fuelAlertSentLevel: "low",
       fuelAlertPendingLevel: null,
@@ -358,6 +363,11 @@ describe("runStructuresJob", () => {
     const result = await run(fakeEsi({ structures: rows }), webhookFetch(posts));
     expect(result.counts).toMatchObject({ queued: 12, alerted: 10 });
     const bodies = posts.map((post) => JSON.stringify(post));
+    for (let index = 1; index < posts.length; index += 1) {
+      expect(
+        Number(posts[index].at) - Number(posts[index - 1].at),
+      ).toBeGreaterThanOrEqual(400);
+    }
     expect(bodies[0]).toContain("S10");
     expect(bodies[1]).toContain("S11");
     expect(bodies[2]).toContain("S20");

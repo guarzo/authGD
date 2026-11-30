@@ -12,6 +12,7 @@ import { EsiError } from "@/lib/esi/client";
 import type { StructuresEsi } from "@/lib/esi/client";
 import { STRUCTURES_SCOPE } from "@/lib/esi/client";
 import {
+  getStructureFuelStatesForUpdate,
   getStructureHolder,
   recordReadState,
   stillStructureHolder,
@@ -208,22 +209,7 @@ export async function runStructuresJob(deps: {
         if (!(await stillStructureHolder(tx, holder.characterId, holder.designatedAt)))
           return;
         const seen = rows.map((r) => r.structureId);
-        const previousRows =
-          seen.length === 0
-            ? []
-            : await tx
-                .select({
-                  structureId: structure.structureId,
-                  corporationId: structure.corporationId,
-                  state: structure.state,
-                  fuelExpires: structure.fuelExpires,
-                  fuelAlertSentLevel: structure.fuelAlertSentLevel,
-                  fuelAlertPendingLevel: structure.fuelAlertPendingLevel,
-                  fuelAlertSentAt: structure.fuelAlertSentAt,
-                  missingSince: structure.missingSince,
-                })
-                .from(structure)
-                .where(inArray(structure.structureId, seen));
+        const previousRows = await getStructureFuelStatesForUpdate(tx, seen);
         const previousById = new Map(previousRows.map((row) => [row.structureId, row]));
 
         for (const r of rows) {
@@ -364,7 +350,13 @@ export async function runStructuresJob(deps: {
         .slice(0, 10);
 
       let firstPostError: string | undefined;
-      for (const candidate of pending) {
+      for (const [index, candidate] of pending.entries()) {
+        if (index > 0) {
+          // Discord limits a webhook to roughly five requests per two seconds.
+          // Ten fuel alerts are allowed by the batch policy, so pace the fan-out
+          // below that ceiling instead of producing a guaranteed 429 burst.
+          await new Promise<void>((resolve) => setTimeout(resolve, 450));
+        }
         try {
           await postStructureWebhook(
             cfg,
@@ -378,6 +370,7 @@ export async function runStructuresJob(deps: {
               sentAt: at,
             }),
             deps.fetchImpl,
+            { mentionRole: candidate.fuelAlertPendingLevel !== "low" },
           );
           const episode =
             candidate.fuelExpires === null

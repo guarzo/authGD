@@ -148,6 +148,7 @@ export async function postStructureWebhook(
   cfg: Config,
   embed: DiscordEmbed,
   fetchImpl: typeof fetch = fetch,
+  options: { mentionRole?: boolean } = {},
 ): Promise<void> {
   const url = resolveStructureWebhookUrl(cfg);
   if (!url) throw new OpsWebhookError("structure webhook not configured");
@@ -164,7 +165,7 @@ export async function postStructureWebhook(
     logSuppressedWrite("structure-webhook", embed.title);
     return;
   }
-  const roleId = cfg.discord.structureRoleId;
+  const roleId = options.mentionRole === false ? undefined : cfg.discord.structureRoleId;
   const body: WebhookBody = {
     ...(roleId ? { content: `<@&${roleId}>` } : {}),
     embeds: [embed],
