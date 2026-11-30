@@ -26,6 +26,7 @@ import {
   monitorRemedy,
   monitorSentence,
   monitorState,
+  rosterIsStale,
   rowTone,
   showsRoster,
   type MonitorInput,
@@ -70,7 +71,9 @@ export default async function StructuresPage({
 
   const [roster, readStates, events] = await Promise.all([
     corporationId ? getRoster(db, corporationId) : Promise.resolve([]),
-    corporationId ? getReadStates(db, corporationId) : Promise.resolve({}),
+    corporationId
+      ? getReadStates(db, corporationId)
+      : Promise.resolve<Awaited<ReturnType<typeof getReadStates>>>({}),
     corporationId
       ? getRecentEvents(db, corporationId, RECENT_EVENT_LIMIT)
       : Promise.resolve([]),
@@ -81,16 +84,20 @@ export default async function StructuresPage({
     ...new Set(roster.map((r) => r.systemId)),
   ]);
 
+  // Retained rows preserve identity for notifications, but `missingSince`
+  // means ESI no longer returned the structure as part of the current roster.
+  const activeRoster = roster.filter((row) => row.missingSince === null);
   const input: MonitorInput = {
     grantable,
     holder: holderView,
     readStates,
-    rosterCount: roster.length,
+    rosterCount: activeRoster.length,
     webhookConfigured: resolveStructureWebhookUrl(cfg) !== undefined,
   };
   const state = monitorState(input);
   const remedy = monitorRemedy(state);
-  const rows = [...roster].sort(compareRosterRows);
+  const rows = [...activeRoster].sort(compareRosterRows);
+  const fuelStale = rosterIsStale(input);
   const notice = doneNotice(done, at);
   const now = Date.now();
 
@@ -111,7 +118,7 @@ export default async function StructuresPage({
         <p className="page__lede">
           {monitorSentence(state, {
             name: input.holder?.name,
-            count: roster.length,
+            count: activeRoster.length,
             forbidden: forbiddenReads(input),
           })}
         </p>
@@ -151,7 +158,7 @@ export default async function StructuresPage({
         )}
       </div>
 
-      {showsRoster(state) && (
+      {showsRoster(state) && rows.length > 0 && (
         <>
           <RuleHead as="h2">Structures ({rows.length})</RuleHead>
           <Scroller label="Structure roster">
@@ -172,6 +179,7 @@ export default async function StructuresPage({
                     row={row}
                     systemName={systemNames.get(row.systemId)}
                     now={now}
+                    fuelStale={fuelStale}
                   />
                 ))}
               </tbody>
@@ -233,10 +241,12 @@ function StructureRow({
   row,
   systemName,
   now,
+  fuelStale,
 }: {
   row: RosterRow;
   systemName: string | undefined;
   now: number;
+  fuelStale: boolean;
 }) {
   const timerIso = row.stateTimerEnd?.toISOString();
   const fuelIso = row.fuelExpires?.toISOString();
@@ -259,9 +269,16 @@ function StructureRow({
           "—"
         )}
       </td>
-      <td>
+      <td data-column="fuel">
         {fuelIso ? (
-          <RelativeTime iso={fuelIso} initial={formatDeadline(fuelIso, now)} countdown />
+          <>
+            <RelativeTime
+              iso={fuelIso}
+              initial={formatDeadline(fuelIso, now)}
+              countdown
+            />
+            {fuelStale && <span className="dim"> (stale)</span>}
+          </>
         ) : (
           "—"
         )}

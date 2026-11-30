@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  forbiddenReads,
   monitorRemedy,
   monitorSentence,
   monitorState,
+  rosterIsStale,
   showsRoster,
   rowTone,
 } from "@/app/admin/structures/view";
@@ -162,6 +164,84 @@ describe("monitorState", () => {
         rosterCount: 0,
       }),
     ).toBe("roster-empty");
+  });
+
+  it("marks a failed roster refresh as stale instead of claiming it is normal", () => {
+    expect(
+      monitorState({
+        ...base,
+        holder: healthyHolder(),
+        rosterCount: 2,
+        readStates: { roster: { readStatus: "failed" } },
+      }),
+    ).toBe("roster-stale");
+  });
+
+  it("keeps a notifications refusal visible when the roster refresh failed", () => {
+    const input = {
+      ...base,
+      holder: healthyHolder(),
+      rosterCount: 2,
+      readStates: {
+        roster: { readStatus: "failed" as const },
+        events: { readStatus: "forbidden" as const },
+      },
+    };
+    const state = monitorState(input);
+    expect(state).toBe("roster-stale");
+    expect(
+      monitorSentence(state, {
+        count: input.rosterCount,
+        forbidden: forbiddenReads(input),
+      }),
+    ).toContain("The corporation also refused the notifications read.");
+  });
+
+  it("marks an empty failed first refresh stale rather than empty", () => {
+    const state = monitorState({
+      ...base,
+      holder: healthyHolder(),
+      readStates: { roster: { readStatus: "failed" } },
+    });
+    expect(state).toBe("roster-stale");
+    expect(monitorSentence(state, { count: 0 })).toBe(
+      "The latest structure refresh failed; no current structures to show.",
+    );
+  });
+});
+
+describe("rosterIsStale", () => {
+  it("marks failed, forbidden and corp-changed reads stale", () => {
+    expect(
+      rosterIsStale({
+        ...base,
+        holder: healthyHolder(),
+        readStates: { roster: { readStatus: "failed" } },
+      }),
+    ).toBe(true);
+    expect(
+      rosterIsStale({
+        ...base,
+        holder: healthyHolder(),
+        readStates: { roster: { readStatus: "forbidden" } },
+      }),
+    ).toBe(true);
+    expect(
+      rosterIsStale({
+        ...base,
+        holder: { ...healthyHolder(), currentCorporationId: 6 },
+      }),
+    ).toBe(true);
+  });
+
+  it("keeps a successful read fresh", () => {
+    expect(
+      rosterIsStale({
+        ...base,
+        holder: healthyHolder(),
+        readStates: { roster: { readStatus: "ok" } },
+      }),
+    ).toBe(false);
   });
 });
 

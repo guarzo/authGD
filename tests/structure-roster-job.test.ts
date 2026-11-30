@@ -167,6 +167,39 @@ describe("runStructuresJob", () => {
     expect(rows.find((r) => r.structureId === 2)?.missingSince).toBeNull();
   });
 
+  it("replaces the stored fuel expiry after a successful refuel refresh", async () => {
+    await designate();
+    const before = new Date("2026-12-01T00:00:00.000Z");
+    const after = new Date("2026-12-08T00:00:00.000Z");
+    await run(fakeEsi({ structures: [struct(1, { fuelExpires: before })] }));
+    await run(fakeEsi({ structures: [struct(1, { fuelExpires: after })] }));
+    expect((await getRoster(ctx.db, CORP))[0].fuelExpires).toEqual(after);
+  });
+
+  it("preserves the last fuel expiry but records a failed stale refresh", async () => {
+    await designate();
+    const fuelExpires = new Date("2026-12-01T00:00:00.000Z");
+    await run(fakeEsi({ structures: [struct(1, { fuelExpires })] }));
+    await expect(
+      run(fakeEsi({ error: new EsiError("ESI down", 503, "transient") })),
+    ).rejects.toThrow("roster read failed");
+    expect((await getRoster(ctx.db, CORP))[0].fuelExpires).toEqual(fuelExpires);
+    const state = (await getReadStates(ctx.db, CORP)).roster;
+    expect(state.readStatus).toBe("failed");
+    expect(state.observedAt).toBeInstanceOf(Date);
+  });
+
+  it("records a stale refresh when token refresh fails transiently", async () => {
+    await designate();
+    await run(fakeEsi({ structures: [struct(1)] }));
+    const ssoDown = (async () => new Response("down", { status: 503 })) as typeof fetch;
+    await expect(run(fakeEsi({ structures: [] }), ssoDown)).rejects.toThrow(
+      "token refresh failed",
+    );
+    expect((await getReadStates(ctx.db, CORP)).roster.readStatus).toBe("failed");
+    expect((await getRoster(ctx.db, CORP))[0].missingSince).toBeNull();
+  });
+
   it("keeps a good type name when the name lookup fails", async () => {
     await designate();
     await run(fakeEsi({ structures: [struct(1)] }));

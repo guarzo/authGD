@@ -11,6 +11,7 @@ export type MonitorState =
   | "corp-changed"
   | "no-corp-roles"
   | "roster-empty"
+  | "roster-stale"
   | "alerts-unconfigured"
   | "normal";
 
@@ -59,10 +60,25 @@ export function monitorState(input: MonitorInput): MonitorState {
   ) {
     return "corp-changed";
   }
+  if (input.readStates.roster?.readStatus === "failed") return "roster-stale";
   if (forbiddenReads(input).length > 0) return "no-corp-roles";
   if (input.rosterCount === 0) return "roster-empty";
   if (!input.webhookConfigured) return "alerts-unconfigured";
   return "normal";
+}
+
+/** Whether the visible roster and fuel values are known to be stale. */
+export function rosterIsStale(input: MonitorInput): boolean {
+  const holder = input.holder;
+  if (
+    holder !== null &&
+    holder.currentCorporationId !== null &&
+    holder.currentCorporationId !== holder.corporationId
+  ) {
+    return true;
+  }
+  const status = input.readStates.roster?.readStatus;
+  return status === "failed" || status === "forbidden";
 }
 
 /** Which of the two reads the corp refused. Both can be forbidden at once. */
@@ -101,7 +117,17 @@ export function monitorSentence(
         .map((k) => READ_LABEL[k])
         .join(" and ")} read.`;
     case "roster-empty":
-      return "Nothing read yet.";
+      return "No current structures to show.";
+    case "roster-stale": {
+      const stale =
+        ctx.count === 0
+          ? "The latest structure refresh failed; no current structures to show."
+          : `${ctx.count ?? 0} last-known ${ctx.count === 1 ? "structure" : "structures"}. The latest refresh failed, so fuel expiry times may be stale.`;
+      const refused = (ctx.forbidden ?? []).map((kind) => READ_LABEL[kind]).join(" and ");
+      return refused
+        ? `${stale} The corporation also refused the ${refused} read.`
+        : stale;
+    }
     case "alerts-unconfigured":
       return `${ctx.count ?? 0} structures. No Discord webhook is set, so nothing is alerted.`;
     case "normal":
@@ -132,6 +158,7 @@ export function monitorRemedy(state: MonitorState): Remedy | null {
     case "corp-changed":
     case "no-corp-roles":
     case "roster-empty":
+    case "roster-stale":
     case "alerts-unconfigured":
     case "normal":
       return null;
@@ -144,7 +171,8 @@ export function showsRoster(state: MonitorState): boolean {
     state === "normal" ||
     state === "alerts-unconfigured" ||
     state === "no-corp-roles" ||
-    state === "corp-changed"
+    state === "corp-changed" ||
+    state === "roster-stale"
   );
 }
 
