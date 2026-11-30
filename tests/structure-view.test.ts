@@ -3,6 +3,7 @@ import {
   monitorRemedy,
   monitorSentence,
   monitorState,
+  rosterIsStale,
   showsRoster,
   rowTone,
 } from "@/app/admin/structures/view";
@@ -162,6 +163,64 @@ describe("monitorState", () => {
         rosterCount: 0,
       }),
     ).toBe("roster-empty");
+  });
+
+  it("marks a failed roster refresh as stale instead of claiming it is normal", () => {
+    expect(
+      monitorState({
+        ...base,
+        holder: healthyHolder(),
+        rosterCount: 2,
+        readStates: { roster: { readStatus: "failed" } },
+      }),
+    ).toBe("roster-stale");
+  });
+
+  it("marks an empty failed first refresh stale rather than empty", () => {
+    const state = monitorState({
+      ...base,
+      holder: healthyHolder(),
+      readStates: { roster: { readStatus: "failed" } },
+    });
+    expect(state).toBe("roster-stale");
+    expect(monitorSentence(state, { count: 0 })).toBe(
+      "The latest structure refresh failed; nothing has been read yet.",
+    );
+  });
+});
+
+describe("rosterIsStale", () => {
+  it("marks failed, forbidden and corp-changed reads stale", () => {
+    expect(
+      rosterIsStale({
+        ...base,
+        holder: healthyHolder(),
+        readStates: { roster: { readStatus: "failed" } },
+      }),
+    ).toBe(true);
+    expect(
+      rosterIsStale({
+        ...base,
+        holder: healthyHolder(),
+        readStates: { roster: { readStatus: "forbidden" } },
+      }),
+    ).toBe(true);
+    expect(
+      rosterIsStale({
+        ...base,
+        holder: { ...healthyHolder(), currentCorporationId: 6 },
+      }),
+    ).toBe(true);
+  });
+
+  it("keeps a successful read fresh", () => {
+    expect(
+      rosterIsStale({
+        ...base,
+        holder: healthyHolder(),
+        readStates: { roster: { readStatus: "ok" } },
+      }),
+    ).toBe(false);
   });
 });
 

@@ -101,6 +101,8 @@ export async function runStructuresJob(deps: {
         return { status: "partial", errorSummary: "holder left the pinned corp", counts };
       }
 
+      const attemptAt = new Date();
+
       // 4. Token. getFreshAccessToken has FOUR outcomes and performs its own
       //    invalidation CAS internally, so this job must not repeat it.
       const token = await getFreshAccessToken(
@@ -118,6 +120,14 @@ export async function runStructuresJob(deps: {
           counts.skipped = 1;
           return { status: "ok", counts };
         }
+        await recordReadState(db, {
+          kind: "roster",
+          corporationId: holder.corporationId,
+          status: "failed",
+          detail: `token-${token.reason}`,
+          observed: false,
+          at: attemptAt,
+        });
         if (token.reason === "transient") {
           return {
             status: "failed",
@@ -130,7 +140,7 @@ export async function runStructuresJob(deps: {
       }
 
       const at = new Date();
-      let rows;
+      let rows: Awaited<ReturnType<StructuresEsi["getCorporationStructures"]>>;
       try {
         rows = await esi.getCorporationStructures(
           holder.corporationId,

@@ -11,7 +11,12 @@
  */
 import { expect, test } from "@playwright/test";
 import { eq } from "drizzle-orm";
-import { character, structure, structureHolder } from "../src/db/schema";
+import {
+  character,
+  structure,
+  structureHolder,
+  structureReadState,
+} from "../src/db/schema";
 import { NOTIFICATIONS_SCOPE, STRUCTURES_SCOPE } from "../src/lib/esi/client";
 import { resetDb, seedMember, sessionCookieFor, testDb } from "./helpers";
 
@@ -58,6 +63,7 @@ test("a seeded roster renders most-alarming-first", async ({ page, context }) =>
       systemId: 30_000_142,
       name: "Alpha Keep",
       state: "shield_vulnerable",
+      fuelExpires: new Date(now.getTime() + 3 * 60 * 60_000),
       observedAt: now,
     },
     {
@@ -78,9 +84,28 @@ test("a seeded roster renders most-alarming-first", async ({ page, context }) =>
       systemId: 30_000_142,
       name: "Charlie Refinery",
       state: "anchoring",
+      fuelExpires: new Date(now.getTime() - 2 * 60_000),
       observedAt: now,
     },
+    {
+      structureId: 1004,
+      corporationId: CORP,
+      typeId: 4,
+      typeName: "Raitaru",
+      systemId: 30_000_142,
+      name: "Gone Structure",
+      state: "online",
+      observedAt: now,
+      missingSince: now,
+    },
   ]);
+  await db.insert(structureReadState).values({
+    kind: "roster",
+    corporationId: CORP,
+    observedAt: now,
+    lastAttemptAt: now,
+    readStatus: "ok",
+  });
   await page.goto("/admin/structures");
 
   const rows = page
@@ -88,6 +113,63 @@ test("a seeded roster renders most-alarming-first", async ({ page, context }) =>
     .locator("tbody > tr");
   await expect(rows).toHaveCount(3);
   await expect(rows.first()).toContainText("hull");
+  await expect(page.getByText("Gone Structure")).toHaveCount(0);
+  await expect(
+    rows.filter({ hasText: "Alpha Keep" }).locator('[data-column="fuel"]'),
+  ).toContainText("3h");
+  await expect(
+    rows.filter({ hasText: "Charlie Refinery" }).locator('[data-column="fuel"]'),
+  ).toContainText("expired");
+});
+
+test("a failed roster refresh labels last-known fuel stale", async ({
+  page,
+  context,
+}) => {
+  const admin = await seedMember(db, { name: "Vela Kaine", isAdmin: true });
+  await context.addCookies([await sessionCookieFor(db, admin.id)]);
+  const holderCharacterId = admin.mainCharacterId!;
+  await db
+    .update(character)
+    .set({
+      scopes: [STRUCTURES_SCOPE, NOTIFICATIONS_SCOPE],
+      tokenStatus: "valid",
+      corporationId: CORP,
+    })
+    .where(eq(character.id, holderCharacterId));
+  await db.insert(structureHolder).values({
+    id: 1,
+    characterId: holderCharacterId,
+    corporationId: CORP,
+    designatedBy: "e2e",
+  });
+  const now = new Date();
+  await db.insert(structure).values({
+    structureId: 2001,
+    corporationId: CORP,
+    typeId: 1,
+    typeName: "Astrahus",
+    systemId: 30_000_142,
+    name: "Last Known Keep",
+    state: "online",
+    fuelExpires: new Date(now.getTime() + 3 * 60 * 60_000),
+    observedAt: now,
+  });
+  await db.insert(structureReadState).values({
+    kind: "roster",
+    corporationId: CORP,
+    observedAt: now,
+    lastAttemptAt: new Date(now.getTime() + 1),
+    readStatus: "failed",
+  });
+
+  await page.goto("/admin/structures");
+
+  await expect(page.getByRole("main")).toContainText("latest refresh failed");
+  const row = page
+    .getByRole("region", { name: "Structure roster" })
+    .locator("tbody > tr");
+  await expect(row.locator('[data-column="fuel"]')).toContainText("stale");
 });
 
 test("designating a holder through the server action clears the ask", async ({
