@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  forbiddenReads,
   monitorRemedy,
   monitorSentence,
   monitorState,
@@ -174,6 +175,26 @@ describe("monitorState", () => {
         readStates: { roster: { readStatus: "failed" } },
       }),
     ).toBe("roster-stale");
+  });
+
+  it("keeps a notifications refusal visible when the roster refresh failed", () => {
+    const input = {
+      ...base,
+      holder: healthyHolder(),
+      rosterCount: 2,
+      readStates: {
+        roster: { readStatus: "failed" as const },
+        events: { readStatus: "forbidden" as const },
+      },
+    };
+    const state = monitorState(input);
+    expect(state).toBe("roster-stale");
+    expect(
+      monitorSentence(state, {
+        count: input.rosterCount,
+        forbidden: forbiddenReads(input),
+      }),
+    ).toContain("The corporation also refused the notifications read.");
   });
 
   it("marks an empty failed first refresh stale rather than empty", () => {

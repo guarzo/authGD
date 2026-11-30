@@ -60,8 +60,8 @@ export function monitorState(input: MonitorInput): MonitorState {
   ) {
     return "corp-changed";
   }
-  if (forbiddenReads(input).length > 0) return "no-corp-roles";
   if (input.readStates.roster?.readStatus === "failed") return "roster-stale";
+  if (forbiddenReads(input).length > 0) return "no-corp-roles";
   if (input.rosterCount === 0) return "roster-empty";
   if (!input.webhookConfigured) return "alerts-unconfigured";
   return "normal";
@@ -118,10 +118,16 @@ export function monitorSentence(
         .join(" and ")} read.`;
     case "roster-empty":
       return "No current structures to show.";
-    case "roster-stale":
-      return ctx.count === 0
-        ? "The latest structure refresh failed; no current structures to show."
-        : `${ctx.count ?? 0} last-known ${ctx.count === 1 ? "structure" : "structures"}. The latest refresh failed, so fuel expiry times may be stale.`;
+    case "roster-stale": {
+      const stale =
+        ctx.count === 0
+          ? "The latest structure refresh failed; no current structures to show."
+          : `${ctx.count ?? 0} last-known ${ctx.count === 1 ? "structure" : "structures"}. The latest refresh failed, so fuel expiry times may be stale.`;
+      const refused = (ctx.forbidden ?? []).map((kind) => READ_LABEL[kind]).join(" and ");
+      return refused
+        ? `${stale} The corporation also refused the ${refused} read.`
+        : stale;
+    }
     case "alerts-unconfigured":
       return `${ctx.count ?? 0} structures. No Discord webhook is set, so nothing is alerted.`;
     case "normal":
