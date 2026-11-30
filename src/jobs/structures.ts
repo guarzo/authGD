@@ -1,5 +1,11 @@
 import { and, eq, inArray, isNull, not } from "drizzle-orm";
 import type { Config } from "@/config";
+import {
+  buildStructureFuelAlertEmbed,
+  classifyStructureFuel,
+  planFuelAlertTransition,
+  type FuelAlertSnapshot,
+} from "@/core/structure-fuel";
 import type { Db } from "@/db";
 import { character, structure } from "@/db/schema";
 import { EsiError } from "@/lib/esi/client";
@@ -10,6 +16,11 @@ import {
   recordReadState,
   stillStructureHolder,
 } from "@/services/structures";
+import {
+  OpsWebhookError,
+  postStructureWebhook,
+  resolveStructureWebhookUrl,
+} from "@/lib/ops-webhook";
 import { runJob, type JobResult } from "@/services/sync-run";
 import { getFreshAccessToken } from "@/services/tokens";
 
@@ -21,6 +32,9 @@ type Counts = {
   corpChanged: number;
   skipped: number;
   forbidden: number;
+  queued: number;
+  alerted: number;
+  failedPosts: number;
 };
 
 /**
@@ -50,6 +64,9 @@ export async function runStructuresJob(deps: {
         corpChanged: 0,
         skipped: 0,
         forbidden: 0,
+        queued: 0,
+        alerted: 0,
+        failedPosts: 0,
       };
 
       // 1. No holder. An unconfigured optional feature must not paint
@@ -185,11 +202,63 @@ export async function runStructuresJob(deps: {
         // leave typeNames empty; rows keep whatever name they already had
       }
 
+      const hasWebhook = resolveStructureWebhookUrl(cfg) !== undefined;
+
       await db.transaction(async (tx) => {
         if (!(await stillStructureHolder(tx, holder.characterId, holder.designatedAt)))
           return;
         const seen = rows.map((r) => r.structureId);
+        const previousRows =
+          seen.length === 0
+            ? []
+            : await tx
+                .select({
+                  structureId: structure.structureId,
+                  corporationId: structure.corporationId,
+                  state: structure.state,
+                  fuelExpires: structure.fuelExpires,
+                  fuelAlertSentLevel: structure.fuelAlertSentLevel,
+                  fuelAlertPendingLevel: structure.fuelAlertPendingLevel,
+                  fuelAlertSentAt: structure.fuelAlertSentAt,
+                  missingSince: structure.missingSince,
+                })
+                .from(structure)
+                .where(inArray(structure.structureId, seen));
+        const previousById = new Map(previousRows.map((row) => [row.structureId, row]));
+
         for (const r of rows) {
+          const previous = previousById.get(r.structureId);
+          const previousSnapshot: FuelAlertSnapshot | null = previous
+            ? {
+                corporationId: previous.corporationId,
+                fuelExpires: previous.fuelExpires,
+                fuelState: classifyStructureFuel(
+                  previous.state,
+                  previous.fuelExpires,
+                  at,
+                ),
+                missingSince: previous.missingSince,
+                sentLevel: previous.fuelAlertSentLevel,
+                pendingLevel: previous.fuelAlertPendingLevel,
+                sentAt: previous.fuelAlertSentAt,
+              }
+            : null;
+          const transition = planFuelAlertTransition(previousSnapshot, {
+            corporationId: holder.corporationId,
+            fuelExpires: r.fuelExpires,
+            fuelState: classifyStructureFuel(r.state, r.fuelExpires, at),
+            missingSince: null,
+            sentLevel: null,
+            pendingLevel: null,
+            sentAt: null,
+          });
+          if (!hasWebhook) transition.pendingLevel = null;
+          if (
+            transition.pendingLevel !== null &&
+            transition.pendingLevel !== previousSnapshot?.pendingLevel
+          ) {
+            counts.queued += 1;
+          }
           const values = {
             structureId: r.structureId,
             corporationId: holder.corporationId,
@@ -201,6 +270,9 @@ export async function runStructuresJob(deps: {
             stateTimerStart: r.stateTimerStart,
             stateTimerEnd: r.stateTimerEnd,
             fuelExpires: r.fuelExpires,
+            fuelAlertSentLevel: transition.sentLevel,
+            fuelAlertPendingLevel: transition.pendingLevel,
+            fuelAlertSentAt: transition.sentAt,
             observedAt: at,
             missingSince: null,
           };
@@ -232,7 +304,7 @@ export async function runStructuresJob(deps: {
         // that reappears next run is cleared here rather than left stamped.
         const missing = await tx
           .update(structure)
-          .set({ missingSince: at })
+          .set({ missingSince: at, fuelAlertPendingLevel: null })
           .where(
             and(
               eq(structure.corporationId, holder.corporationId),
@@ -253,6 +325,100 @@ export async function runStructuresJob(deps: {
         });
       });
 
+      if (!hasWebhook) return { status: "ok", counts };
+      if (!(await stillStructureHolder(db, holder.characterId, holder.designatedAt))) {
+        return { status: "ok", counts };
+      }
+
+      const allPending = await db
+        .select({
+          structureId: structure.structureId,
+          name: structure.name,
+          typeName: structure.typeName,
+          systemId: structure.systemId,
+          fuelExpires: structure.fuelExpires,
+          fuelAlertPendingLevel: structure.fuelAlertPendingLevel,
+        })
+        .from(structure)
+        .where(
+          and(
+            eq(structure.corporationId, holder.corporationId),
+            isNull(structure.missingSince),
+            not(isNull(structure.fuelAlertPendingLevel)),
+          ),
+        );
+      const priority = { out: 3, critical: 2, low: 1 } as const;
+      const pending = allPending
+        .filter(
+          (
+            row,
+          ): row is typeof row & {
+            fuelAlertPendingLevel: "low" | "critical" | "out";
+          } => row.fuelAlertPendingLevel !== null,
+        )
+        .sort(
+          (a, b) =>
+            priority[b.fuelAlertPendingLevel] - priority[a.fuelAlertPendingLevel] ||
+            a.structureId - b.structureId,
+        )
+        .slice(0, 10);
+
+      let firstPostError: string | undefined;
+      for (const candidate of pending) {
+        try {
+          await postStructureWebhook(
+            cfg,
+            buildStructureFuelAlertEmbed({
+              structureId: candidate.structureId,
+              structureName: candidate.name,
+              typeName: candidate.typeName,
+              systemId: candidate.systemId,
+              fuelExpires: candidate.fuelExpires,
+              level: candidate.fuelAlertPendingLevel,
+              sentAt: at,
+            }),
+            deps.fetchImpl,
+          );
+          const episode =
+            candidate.fuelExpires === null
+              ? isNull(structure.fuelExpires)
+              : eq(structure.fuelExpires, candidate.fuelExpires);
+          const flipped = await db
+            .update(structure)
+            .set({
+              fuelAlertSentLevel: candidate.fuelAlertPendingLevel,
+              fuelAlertPendingLevel: null,
+              fuelAlertSentAt: at,
+            })
+            .where(
+              and(
+                eq(structure.structureId, candidate.structureId),
+                eq(structure.corporationId, holder.corporationId),
+                eq(structure.fuelAlertPendingLevel, candidate.fuelAlertPendingLevel),
+                episode,
+                isNull(structure.missingSince),
+              ),
+            )
+            .returning({ id: structure.structureId });
+          if (flipped.length > 0) counts.alerted += 1;
+        } catch (err) {
+          counts.failedPosts += 1;
+          if (firstPostError === undefined) {
+            firstPostError =
+              err instanceof OpsWebhookError
+                ? err.message
+                : "structure fuel alert post failed";
+          }
+        }
+      }
+
+      if (counts.failedPosts > 0) {
+        return {
+          status: "partial",
+          errorSummary: `some fuel alerts failed to post: ${firstPostError}`,
+          counts,
+        };
+      }
       return { status: "ok", counts };
     },
     deps.onRunFinished,

@@ -1,4 +1,5 @@
 import { STRUCTURE_ROSTER_STALE_MS } from "@/core/schedules";
+import type { DiscordEmbed } from "@/core/structure-event";
 
 export { STRUCTURE_ROSTER_STALE_MS } from "@/core/schedules";
 
@@ -78,6 +79,45 @@ export type FuelAlertTransition = Pick<
   "sentLevel" | "pendingLevel" | "sentAt"
 >;
 
+function truncateTitle(value: string): string {
+  const chars = Array.from(value);
+  return chars.length <= 256 ? value : `${chars.slice(0, 255).join("")}…`;
+}
+
+export function buildStructureFuelAlertEmbed(input: {
+  structureId: number;
+  structureName: string | null;
+  typeName: string | null;
+  systemId: number;
+  fuelExpires: Date | null;
+  level: FuelLevel;
+  sentAt: Date;
+}): DiscordEmbed {
+  const subject =
+    input.structureName ?? input.typeName ?? `Structure ${input.structureId}`;
+  const label =
+    input.level === "out"
+      ? "is out of fuel"
+      : `has ${input.level === "critical" ? "critical" : "low"} fuel`;
+  const color =
+    input.level === "out" ? 0xe74c3c : input.level === "critical" ? 0xe67e22 : 0xf1c40f;
+  return {
+    title: truncateTitle(`${subject} ${label}`),
+    color,
+    fields: input.fuelExpires
+      ? [
+          {
+            name: "Fuel expires",
+            value: `<t:${Math.floor(input.fuelExpires.getTime() / 1000)}:F>`,
+          },
+        ]
+      : [{ name: "Fuel", value: "No deadline reported by ESI" }],
+    url: `https://zkillboard.com/system/${input.systemId}/`,
+    timestamp: input.sentAt.toISOString(),
+    footer: { text: `Structure ${input.structureId}` },
+  };
+}
+
 /** Purely decides what the successful roster write should persist. Delivery is
  * recorded by the worker only after the webhook succeeds. */
 export function planFuelAlertTransition(
@@ -104,8 +144,8 @@ export function planFuelAlertTransition(
       current.fuelExpires !== null &&
       current.fuelExpires.getTime() > previous.fuelExpires.getTime());
 
-  let sentLevel: FuelLevel | null = newEpisode ? null : retained.sentLevel;
-  let sentAt: Date | null = newEpisode ? null : retained.sentAt;
+  const sentLevel: FuelLevel | null = newEpisode ? null : retained.sentLevel;
+  const sentAt: Date | null = newEpisode ? null : retained.sentAt;
   let pendingLevel: FuelLevel | null = newEpisode ? null : retained.pendingLevel;
 
   if (current.fuelState === "neutral" || current.fuelState === "unknown") {
