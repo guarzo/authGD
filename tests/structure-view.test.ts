@@ -184,7 +184,7 @@ describe("monitorState", () => {
     });
     expect(state).toBe("roster-stale");
     expect(monitorSentence(state, { count: 0 })).toBe(
-      "The latest structure refresh failed; nothing has been read yet.",
+      "The latest structure refresh failed; no current structures to show.",
     );
   });
 });

@@ -120,7 +120,7 @@ export function monitorSentence(
       return "No current structures to show.";
     case "roster-stale":
       return ctx.count === 0
-        ? "The latest structure refresh failed; nothing has been read yet."
+        ? "The latest structure refresh failed; no current structures to show."
         : `${ctx.count ?? 0} last-known ${ctx.count === 1 ? "structure" : "structures"}. The latest refresh failed, so fuel expiry times may be stale.`;
     case "alerts-unconfigured":
       return `${ctx.count ?? 0} structures. No Discord webhook is set, so nothing is alerted.`;
