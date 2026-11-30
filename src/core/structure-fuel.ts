@@ -9,6 +9,7 @@ export type FuelState = FuelLevel | "neutral" | "unknown";
 
 const LOW_FUEL_MS = 7 * 24 * 60 * 60_000;
 const CRITICAL_FUEL_MS = 48 * 60 * 60_000;
+const REFUEL_MINIMUM_EXTENSION_MS = 60 * 60_000;
 
 /** States where an omitted fuel deadline is consistent with the structure not yet
  * or no longer being fuelled. Any state CCP adds in the future stays unknown rather
@@ -142,7 +143,8 @@ export function planFuelAlertTransition(
     (previous.fuelExpires === null && current.fuelExpires !== null) ||
     (previous.fuelExpires !== null &&
       current.fuelExpires !== null &&
-      current.fuelExpires.getTime() > previous.fuelExpires.getTime());
+      current.fuelExpires.getTime() - previous.fuelExpires.getTime() >=
+        REFUEL_MINIMUM_EXTENSION_MS);
 
   const sentLevel: FuelLevel | null = newEpisode ? null : retained.sentLevel;
   const sentAt: Date | null = newEpisode ? null : retained.sentAt;

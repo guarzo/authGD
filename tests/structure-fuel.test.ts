@@ -115,6 +115,25 @@ describe("planFuelAlertTransition", () => {
     ).toEqual({ sentLevel: "low", pendingLevel: null, sentAt });
   });
 
+  it("does not treat a small deadline drift as refuel", () => {
+    const sentAt = hours(-1);
+    const deadline = hours(24 * 2);
+    expect(
+      planFuelAlertTransition(
+        snapshot({
+          fuelExpires: deadline,
+          fuelState: "critical",
+          sentLevel: "critical",
+          sentAt,
+        }),
+        snapshot({
+          fuelExpires: new Date(deadline.getTime() + 59 * 60_000),
+          fuelState: "critical",
+        }),
+      ),
+    ).toEqual({ sentLevel: "critical", pendingLevel: null, sentAt });
+  });
+
   it("resets the episode when the deadline moves later even in the same bucket", () => {
     const sentAt = hours(-1);
     expect(
