@@ -235,6 +235,27 @@ describe("monitorState", () => {
     );
   });
 
+  it("ages a previously observed empty roster without calling a never-read roster stale", () => {
+    const staleEmpty = {
+      ...base,
+      holder: healthyHolder(),
+      readStates: {
+        roster: {
+          readStatus: "ok" as const,
+          observedAt: new Date(NOW.getTime() - 151 * 60_000),
+        },
+      },
+    };
+    expect(monitorState(staleEmpty)).toBe("roster-stale");
+    expect(
+      monitorState({
+        ...base,
+        holder: healthyHolder(),
+        readStates: {},
+      }),
+    ).toBe("roster-empty");
+  });
+
   it("keeps the 2h30 age boundary fresh", () => {
     const input = {
       ...base,

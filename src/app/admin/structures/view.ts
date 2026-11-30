@@ -96,8 +96,9 @@ export function rosterIsStale(input: MonitorInput): boolean {
 
 /** Staleness caused only by elapsed time since the last successful roster read. */
 export function rosterIsOld(input: MonitorInput, now: Date): boolean {
-  if (input.rosterCount === 0) return false;
-  return isStructureRosterStale(input.readStates.roster?.observedAt ?? null, now);
+  const observedAt = input.readStates.roster?.observedAt;
+  if (observedAt === null || observedAt === undefined) return false;
+  return isStructureRosterStale(observedAt, now);
 }
 
 /** Which of the two reads the corp refused. Both can be forbidden at once. */

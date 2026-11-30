@@ -80,9 +80,9 @@ export type FuelAlertTransition = Pick<
   "sentLevel" | "pendingLevel" | "sentAt"
 >;
 
-function truncateTitle(value: string): string {
+function truncateCodePoints(value: string, max: number): string {
   const chars = Array.from(value);
-  return chars.length <= 256 ? value : `${chars.slice(0, 255).join("")}…`;
+  return chars.length <= max ? value : `${chars.slice(0, max - 1).join("")}…`;
 }
 
 export function buildStructureFuelAlertEmbed(input: {
@@ -100,10 +100,12 @@ export function buildStructureFuelAlertEmbed(input: {
     input.level === "out"
       ? "is out of fuel"
       : `has ${input.level === "critical" ? "critical" : "low"} fuel`;
+  const suffix = ` ${label}`;
+  const title = `${truncateCodePoints(subject, 256 - Array.from(suffix).length)}${suffix}`;
   const color =
     input.level === "out" ? 0xe74c3c : input.level === "critical" ? 0xe67e22 : 0xf1c40f;
   return {
-    title: truncateTitle(`${subject} ${label}`),
+    title,
     color,
     fields: input.fuelExpires
       ? [
@@ -156,7 +158,9 @@ export function planFuelAlertTransition(
     const level = current.fuelState;
     if (sentLevel !== null && FUEL_RANK[sentLevel] >= FUEL_RANK[level]) {
       pendingLevel = null;
-    } else if (pendingLevel === null || FUEL_RANK[level] > FUEL_RANK[pendingLevel]) {
+    } else {
+      // A new classification supersedes an unsent obsolete level in either
+      // direction. Retrying the same current level stays idempotent.
       pendingLevel = level;
     }
   }

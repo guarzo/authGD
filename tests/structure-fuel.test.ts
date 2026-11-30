@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   STRUCTURE_ROSTER_STALE_MS,
+  buildStructureFuelAlertEmbed,
   classifyStructureFuel,
   isStructureRosterStale,
   planFuelAlertTransition,
@@ -87,6 +88,22 @@ describe("classifyStructureFuel", () => {
   });
 });
 
+describe("buildStructureFuelAlertEmbed", () => {
+  it("keeps the complete fuel label inside Discord's 256-code-point title limit", () => {
+    const embed = buildStructureFuelAlertEmbed({
+      structureId: 1,
+      structureName: "X".repeat(280),
+      typeName: null,
+      systemId: 30000142,
+      fuelExpires: hours(24),
+      level: "critical",
+      sentAt: now,
+    });
+    expect(Array.from(embed.title)).toHaveLength(256);
+    expect(embed.title).toMatch(/ has critical fuel$/);
+  });
+});
+
 describe("planFuelAlertTransition", () => {
   it("queues the first current actionable level", () => {
     expect(planFuelAlertTransition(null, snapshot({ fuelState: "critical" }))).toEqual({
@@ -103,6 +120,23 @@ describe("planFuelAlertTransition", () => {
         snapshot({ fuelExpires: hours(24), fuelState: "critical" }),
       ),
     ).toMatchObject({ pendingLevel: "critical", sentLevel: null });
+  });
+
+  it("replaces an obsolete higher pending level after reclassification", () => {
+    const deadline = hours(48);
+    expect(
+      planFuelAlertTransition(
+        snapshot({
+          fuelExpires: deadline,
+          fuelState: "critical",
+          pendingLevel: "critical",
+        }),
+        snapshot({
+          fuelExpires: new Date(deadline.getTime() + 30 * 60_000),
+          fuelState: "low",
+        }),
+      ),
+    ).toMatchObject({ pendingLevel: "low", sentLevel: null });
   });
 
   it("does not queue a level already successfully sent", () => {
