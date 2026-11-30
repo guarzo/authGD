@@ -1,4 +1,9 @@
 import type { StructureReadStatus } from "@/db/schema";
+import {
+  classifyStructureFuel,
+  isStructureRosterStale,
+  type FuelState,
+} from "@/core/structure-fuel";
 import type { HolderView } from "@/services/structures";
 import { NOTIFICATIONS_SCOPE, STRUCTURES_SCOPE } from "@/lib/esi/client";
 
@@ -25,9 +30,15 @@ const REAUTH_HREF = "/auth/eve/link";
 export type MonitorInput = {
   grantable: { characterId: number; name: string } | null;
   holder: HolderView | null;
-  readStates: Partial<Record<"roster" | "events", { readStatus: StructureReadStatus }>>;
+  readStates: Partial<
+    Record<
+      "roster" | "events",
+      { readStatus: StructureReadStatus; observedAt?: Date | null }
+    >
+  >;
   rosterCount: number;
   webhookConfigured: boolean;
+  now: Date;
 };
 
 /**
@@ -60,7 +71,9 @@ export function monitorState(input: MonitorInput): MonitorState {
   ) {
     return "corp-changed";
   }
-  if (input.readStates.roster?.readStatus === "failed") return "roster-stale";
+  if (input.readStates.roster?.readStatus === "failed" || rosterIsOld(input, input.now)) {
+    return "roster-stale";
+  }
   if (forbiddenReads(input).length > 0) return "no-corp-roles";
   if (input.rosterCount === 0) return "roster-empty";
   if (!input.webhookConfigured) return "alerts-unconfigured";
@@ -81,6 +94,12 @@ export function rosterIsStale(input: MonitorInput): boolean {
   return status === "failed" || status === "forbidden";
 }
 
+/** Staleness caused only by elapsed time since the last successful roster read. */
+export function rosterIsOld(input: MonitorInput, now: Date): boolean {
+  if (input.rosterCount === 0) return false;
+  return isStructureRosterStale(input.readStates.roster?.observedAt ?? null, now);
+}
+
 /** Which of the two reads the corp refused. Both can be forbidden at once. */
 export function forbiddenReads(input: MonitorInput): ("roster" | "events")[] {
   const out: ("roster" | "events")[] = [];
@@ -96,7 +115,12 @@ const READ_LABEL: Record<"roster" | "events", string> = {
 
 export function monitorSentence(
   state: MonitorState,
-  ctx: { name?: string; count?: number; forbidden?: ("roster" | "events")[] },
+  ctx: {
+    name?: string;
+    count?: number;
+    forbidden?: ("roster" | "events")[];
+    staleAge?: string;
+  },
 ): string {
   const who = ctx.name ?? "The holder";
   switch (state) {
@@ -119,8 +143,9 @@ export function monitorSentence(
     case "roster-empty":
       return "No current structures to show.";
     case "roster-stale": {
-      const stale =
-        ctx.count === 0
+      const stale = ctx.staleAge
+        ? `${ctx.count ?? 0} last-known ${ctx.count === 1 ? "structure" : "structures"}. Last successful refresh ${ctx.staleAge}; fuel expiry times may be stale.`
+        : ctx.count === 0
           ? "The latest structure refresh failed; no current structures to show."
           : `${ctx.count ?? 0} last-known ${ctx.count === 1 ? "structure" : "structures"}. The latest refresh failed, so fuel expiry times may be stale.`;
       const refused = (ctx.forbidden ?? []).map((kind) => READ_LABEL[kind]).join(" and ");
@@ -172,8 +197,42 @@ export function showsRoster(state: MonitorState): boolean {
     state === "alerts-unconfigured" ||
     state === "no-corp-roles" ||
     state === "corp-changed" ||
-    state === "roster-stale"
+    state === "roster-stale" ||
+    state === "scope-dropped" ||
+    state === "holder-needs-reauth" ||
+    state === "holder-no-token"
   );
+}
+
+export function fuelPresentation(
+  structureState: string,
+  fuelExpires: Date | null,
+  now: Date,
+  stale: boolean,
+): {
+  state: FuelState;
+  label: string;
+  tone: "bad" | "warn" | "neutral";
+  stale: boolean;
+} {
+  const state = classifyStructureFuel(structureState, fuelExpires, now);
+  const label =
+    state === "low"
+      ? "low fuel"
+      : state === "critical"
+        ? "critical fuel"
+        : state === "out"
+          ? "out of fuel"
+          : state === "unknown"
+            ? "fuel not reported"
+            : "";
+  const tone =
+    state === "low"
+      ? "warn"
+      : state === "critical" || state === "out"
+        ? "bad"
+        : "neutral";
+  return { state, label, tone, stale };
 }
 
 /**

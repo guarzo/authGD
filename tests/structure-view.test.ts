@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   forbiddenReads,
+  fuelPresentation,
   monitorRemedy,
   monitorSentence,
   monitorState,
+  rosterIsOld,
   rosterIsStale,
   showsRoster,
   rowTone,
@@ -22,12 +24,16 @@ function healthyHolder(): HolderView {
   };
 }
 
+const NOW = new Date("2026-11-30T12:00:00.000Z");
 const base = {
   grantable: null,
   holder: null,
-  readStates: {},
+  readStates: {
+    roster: { readStatus: "ok" as const, observedAt: NOW },
+  },
   rosterCount: 0,
   webhookConfigured: true,
+  now: NOW,
 };
 
 describe("monitorState", () => {
@@ -208,6 +214,42 @@ describe("monitorState", () => {
       "The latest structure refresh failed; no current structures to show.",
     );
   });
+
+  it("marks a successful roster stale after more than 2h30", () => {
+    const input = {
+      ...base,
+      holder: healthyHolder(),
+      rosterCount: 2,
+      readStates: {
+        roster: {
+          readStatus: "ok" as const,
+          observedAt: new Date(NOW.getTime() - 150 * 60_000 - 1),
+        },
+      },
+    };
+    const state = monitorState(input);
+    expect(rosterIsOld(input, NOW)).toBe(true);
+    expect(state).toBe("roster-stale");
+    expect(monitorSentence(state, { count: 2, staleAge: "3h ago" })).toContain(
+      "Last successful refresh 3h ago",
+    );
+  });
+
+  it("keeps the 2h30 age boundary fresh", () => {
+    const input = {
+      ...base,
+      holder: healthyHolder(),
+      rosterCount: 2,
+      readStates: {
+        roster: {
+          readStatus: "ok" as const,
+          observedAt: new Date(NOW.getTime() - 150 * 60_000),
+        },
+      },
+    };
+    expect(rosterIsOld(input, NOW)).toBe(false);
+    expect(monitorState(input)).toBe("normal");
+  });
 });
 
 describe("rosterIsStale", () => {
@@ -245,6 +287,39 @@ describe("rosterIsStale", () => {
   });
 });
 
+describe("fuelPresentation", () => {
+  it("pairs each urgent/unknown fuel state with explicit text and tone", () => {
+    expect(
+      fuelPresentation(
+        "online_deprecated",
+        new Date(NOW.getTime() + 6 * 86_400_000),
+        NOW,
+        false,
+      ),
+    ).toEqual({ state: "low", label: "low fuel", tone: "warn", stale: false });
+    expect(
+      fuelPresentation(
+        "online_deprecated",
+        new Date(NOW.getTime() + 36 * 3_600_000),
+        NOW,
+        true,
+      ),
+    ).toEqual({ state: "critical", label: "critical fuel", tone: "bad", stale: true });
+    expect(fuelPresentation("online_deprecated", null, NOW, false)).toEqual({
+      state: "out",
+      label: "out of fuel",
+      tone: "bad",
+      stale: false,
+    });
+    expect(fuelPresentation("anchoring", null, NOW, true)).toEqual({
+      state: "unknown",
+      label: "fuel not reported",
+      tone: "neutral",
+      stale: true,
+    });
+  });
+});
+
 describe("showsRoster", () => {
   it("renders roster for normal and alert-unconfigured states", () => {
     expect(showsRoster("normal")).toBe(true);
@@ -254,6 +329,9 @@ describe("showsRoster", () => {
   it("renders roster for broken states where seeing what is known matters", () => {
     expect(showsRoster("no-corp-roles")).toBe(true);
     expect(showsRoster("corp-changed")).toBe(true);
+    expect(showsRoster("scope-dropped")).toBe(true);
+    expect(showsRoster("holder-needs-reauth")).toBe(true);
+    expect(showsRoster("holder-no-token")).toBe(true);
   });
 
   it("does not render roster for states with no data to show", () => {

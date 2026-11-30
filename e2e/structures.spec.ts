@@ -98,6 +98,27 @@ test("a seeded roster renders most-alarming-first", async ({ page, context }) =>
       observedAt: now,
       missingSince: now,
     },
+    {
+      structureId: 1005,
+      corporationId: CORP,
+      typeId: 4,
+      typeName: "Raitaru",
+      systemId: 30_000_142,
+      name: "Low Fuel Rig",
+      state: "online_deprecated",
+      fuelExpires: new Date(now.getTime() + 6 * 24 * 60 * 60_000),
+      observedAt: now,
+    },
+    {
+      structureId: 1006,
+      corporationId: CORP,
+      typeId: 4,
+      typeName: "Raitaru",
+      systemId: 30_000_142,
+      name: "Deploying Rig",
+      state: "anchoring",
+      observedAt: now,
+    },
   ]);
   await db.insert(structureReadState).values({
     kind: "roster",
@@ -111,7 +132,7 @@ test("a seeded roster renders most-alarming-first", async ({ page, context }) =>
   const rows = page
     .getByRole("region", { name: "Structure roster" })
     .locator("tbody > tr");
-  await expect(rows).toHaveCount(3);
+  await expect(rows).toHaveCount(5);
   await expect(rows.first()).toContainText("hull");
   await expect(page.getByText("Gone Structure")).toHaveCount(0);
   await expect(
@@ -119,7 +140,64 @@ test("a seeded roster renders most-alarming-first", async ({ page, context }) =>
   ).toContainText("3h");
   await expect(
     rows.filter({ hasText: "Charlie Refinery" }).locator('[data-column="fuel"]'),
-  ).toContainText("expired");
+  ).toContainText("out of fuel");
+  await expect(
+    rows.filter({ hasText: "Alpha Keep" }).locator('[data-column="fuel"]'),
+  ).toContainText("critical fuel");
+  await expect(
+    rows.filter({ hasText: "Low Fuel Rig" }).locator('[data-column="fuel"]'),
+  ).toContainText("low fuel");
+  await expect(
+    rows.filter({ hasText: "Deploying Rig" }).locator('[data-column="fuel"]'),
+  ).toContainText("fuel not reported");
+});
+
+test("an old successful roster is labelled stale by age", async ({ page, context }) => {
+  const admin = await seedMember(db, { name: "Vela Kaine", isAdmin: true });
+  await context.addCookies([await sessionCookieFor(db, admin.id)]);
+  const holderCharacterId = admin.mainCharacterId!;
+  await db
+    .update(character)
+    .set({
+      scopes: [STRUCTURES_SCOPE, NOTIFICATIONS_SCOPE],
+      tokenStatus: "valid",
+      corporationId: CORP,
+    })
+    .where(eq(character.id, holderCharacterId));
+  await db.insert(structureHolder).values({
+    id: 1,
+    characterId: holderCharacterId,
+    corporationId: CORP,
+    designatedBy: "e2e",
+  });
+  const observedAt = new Date(Date.now() - 3 * 60 * 60_000);
+  await db.insert(structure).values({
+    structureId: 3001,
+    corporationId: CORP,
+    typeId: 1,
+    typeName: "Astrahus",
+    systemId: 30_000_142,
+    name: "Old Keep",
+    state: "online_deprecated",
+    fuelExpires: new Date(Date.now() + 6 * 24 * 60 * 60_000),
+    observedAt,
+  });
+  await db.insert(structureReadState).values({
+    kind: "roster",
+    corporationId: CORP,
+    observedAt,
+    lastAttemptAt: observedAt,
+    readStatus: "ok",
+  });
+
+  await page.goto("/admin/structures");
+
+  await expect(page.getByRole("main")).toContainText("Last successful refresh");
+  const fuel = page
+    .getByRole("region", { name: "Structure roster" })
+    .locator('[data-column="fuel"]');
+  await expect(fuel).toContainText("low fuel");
+  await expect(fuel).toContainText("stale");
 });
 
 test("a failed roster refresh labels last-known fuel stale", async ({
