@@ -1,5 +1,5 @@
 import { createHash, randomUUID, sign } from "node:crypto";
-import PgBoss from "pg-boss";
+import { PgBoss } from "pg-boss";
 import { eq } from "drizzle-orm";
 import { test, expect } from "./fleet-browser";
 import { getFleetHttp } from "../tests/helpers/fleet-http";
@@ -24,6 +24,7 @@ import {
 import { COMBAT_CAPABILITY, SHARED_CAPABILITY } from "../src/core/fleet-sharing";
 import { FLEET_READ_SCOPE, createEsiClient } from "../src/lib/esi/client";
 import { encryptToken } from "../src/lib/crypto";
+import { pgBossOptions } from "../src/lib/pg-boss";
 import { createDiscordClient } from "../src/lib/discord/rest";
 import { createWandererClient } from "../src/lib/wanderer/client";
 import { transitionFleetSharingMode } from "../src/services/fleet-sharing-mode";
@@ -54,8 +55,8 @@ test("signed HTTP source Start, worker authority and two-account shared snapshot
     // Reverse disposal: producers/admission first, original credentials next,
     // then pg-boss and finally the application pool, even when a stop fails.
     const { db } = own(testDb(), ({ pool }) => pool.end());
-    const boss = own(new PgBoss({ connectionString: TEST_DATABASE_URL }), (boss) =>
-      boss.stop({ graceful: true, wait: true }),
+    const boss = own(new PgBoss(pgBossOptions(TEST_DATABASE_URL)), (boss) =>
+      boss.stop({ graceful: true, timeout: 30_000 }),
     );
     boss.on("error", errors.record);
     const owner = own(createFleetSourceOwner(), (owner) => owner.drain());

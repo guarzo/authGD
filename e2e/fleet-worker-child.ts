@@ -1,8 +1,9 @@
-import PgBoss from "pg-boss";
+import { PgBoss } from "pg-boss";
 import { createDb } from "../src/db";
 import { loadConfig } from "../src/config";
 import { buildJobHandlers } from "../src/worker/handlers";
 import { startDispatcher } from "../src/worker/dispatcher";
+import { pgBossOptions } from "../src/lib/pg-boss";
 import { QUEUES } from "../src/worker/queues";
 import {
   createFleetSourceOwner,
@@ -20,7 +21,7 @@ import { createWandererClient } from "../src/lib/wanderer/client";
 // Construct other handler dependencies, but register/dispatch ONLY fleet-source.
 const cfg = loadConfig(process.env);
 const { db, pool } = createDb(cfg.databaseUrl);
-const boss = new PgBoss({ connectionString: cfg.databaseUrl });
+const boss = new PgBoss(pgBossOptions(cfg.databaseUrl));
 const owner = createFleetSourceOwner();
 let stopDispatch: (() => Promise<void>) | undefined;
 let stopScheduler: (() => Promise<void>) | undefined;
@@ -50,7 +51,7 @@ async function close() {
         await owner.drain();
       },
       async () => {
-        await boss.stop({ graceful: true, wait: true });
+        await boss.stop({ graceful: true, timeout: 30_000 });
       },
       async () => {
         await pool.end();
@@ -95,7 +96,7 @@ async function main() {
     retryDelay: 0,
     retryBackoff: false,
     expireInSeconds: 30,
-    retentionMinutes: 1,
+    retentionSeconds: 60,
   };
   await boss.createQueue(QUEUES.fleetSource, options);
   await boss.updateQueue(QUEUES.fleetSource, options);

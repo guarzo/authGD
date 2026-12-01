@@ -1,4 +1,4 @@
-import PgBoss from "pg-boss";
+import { PgBoss } from "pg-boss";
 import { z } from "zod";
 import { getConfig } from "@/config";
 import { createDb } from "@/db";
@@ -6,6 +6,7 @@ import { createDiscordClient } from "@/lib/discord/rest";
 import { createEsiClient } from "@/lib/esi/client";
 import { createProgressNotifier } from "@/lib/healthcheck-progress";
 import { postOpsWebhookOrThrow, postOpsWebhookUrl } from "@/lib/ops-webhook";
+import { pgBossOptions } from "@/lib/pg-boss";
 import { createWandererClient } from "@/lib/wanderer/client";
 import { startDispatcher } from "@/worker/dispatcher";
 import {
@@ -15,6 +16,7 @@ import {
   startFleetAutomaticWork,
 } from "@/worker/fleet-source-scheduler";
 import { buildJobHandlers } from "@/worker/handlers";
+import { workerCutoverState } from "@/worker/cutover-gate";
 import { QUEUES, createQueues, scheduleJobs } from "@/worker/queues";
 
 const deadLetterSchema = z.object({ jobType: z.string().optional() }).nullish();
@@ -44,10 +46,22 @@ async function main(): Promise<void> {
   logStartupBanner(cfg);
   const { db, pool } = createDb(cfg.databaseUrl);
 
+  const cutoverState = await workerCutoverState(db);
+  if (cutoverState === "rolled-back") {
+    await pool.end();
+    throw new Error("authGD worker: pg-boss rollback completed; v12 image must not run");
+  }
+  if (cutoverState === "pending") {
+    console.log("authGD worker: pg-boss cutover pending; worker remains stopped");
+    await pool.end();
+    return;
+  }
+
   // pg-boss keeps its own pool, separate from createDb's — cap it too.
-  const boss = new PgBoss({ connectionString: cfg.databaseUrl, max: 5 });
+  const boss = new PgBoss(pgBossOptions(cfg.databaseUrl, { max: 5 }));
   boss.on("error", (err) => console.error("pg-boss error", err));
-  await boss.start();
+  boss.on("warning", (warning) => console.warn("pg-boss warning", warning));
+  await boss.start({ attempts: 4 });
   await createQueues(boss);
 
   const sourceOwner = createFleetSourceOwner();
@@ -124,10 +138,10 @@ async function main(): Promise<void> {
       await stopDispatcher();
       // Stop admitting source work before draining, but leave BOTH resource
       // pools open until the original callback's credential CAS has settled.
-      await boss.offWork(QUEUES.fleetSource);
-      await boss.offWork(QUEUES.fleetAutomatic);
+      await boss.offWork(QUEUES.fleetSource, { wait: true });
+      await boss.offWork(QUEUES.fleetAutomatic, { wait: true });
       await sourceOwner.drain();
-      await boss.stop({ graceful: true, wait: true });
+      await boss.stop({ graceful: true, timeout: 30_000 });
       await pool.end();
     } catch (err) {
       console.error("worker shutdown failed", err);
@@ -143,16 +157,13 @@ async function main(): Promise<void> {
 /**
  * A worker that has not finished booting in this long is not going to.
  *
- * pg-boss's `start()` retries its connection indefinitely: with valid config
- * but an unreachable database it neither resolves nor rejects, so the process
- * sits past the startup banner forever. That is worse than crashing — Fly sees
- * a live process, never restarts it, and `main().catch()` below never fires, so
- * no alert is sent either. The worker is silently doing nothing, which is the
- * exact failure mode this file is meant to eliminate.
+ * pg-boss 12 bounds startup with `attempts`, but an in-flight connection claim,
+ * queue setup, or the app's own initialization can still outlive the process's
+ * boot budget. The watchdog remains the final guard so Fly receives a failure
+ * rather than leaving a silent non-worker process alive.
  *
- * 60s is deliberately generous. Migrations run in the Fly release command, not
- * here, so a healthy boot is a connection and a handful of CREATE-IF-NOT-EXISTS
- * statements — seconds, not minutes.
+ * 60s is deliberately generous. The database gate and schema copy are separate
+ * operational steps; a healthy boot only connects and establishes queues.
  */
 const BOOT_TIMEOUT_MS = 60_000;
 
@@ -220,7 +231,7 @@ function failBoot(err: unknown, safeSummary?: string): void {
 const bootTimer = setTimeout(() => {
   // Self-authored message, so it is safe to publish — and it is the most
   // actionable alert this file can send, naming the likeliest cause.
-  const summary = `worker boot did not complete within ${BOOT_TIMEOUT_MS / 1000}s — most likely the database is unreachable (pg-boss retries forever without failing)`;
+  const summary = `worker boot did not complete within ${BOOT_TIMEOUT_MS / 1000}s — most likely database setup or pg-boss startup is blocked`;
   failBoot(new Error(summary), summary);
 }, BOOT_TIMEOUT_MS);
 

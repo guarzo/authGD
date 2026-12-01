@@ -1,27 +1,64 @@
 import { sql } from "drizzle-orm";
-import PgBoss from "pg-boss";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { PgBoss } from "pg-boss";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb } from "@/db";
+import { PGBOSS_SCHEMA, pgBossOptions } from "@/lib/pg-boss";
 import { QUEUES, createQueues, globalSingletonKey, scheduleJobs } from "@/worker/queues";
 import { TEST_URL } from "./helpers/db";
 
 let boss: PgBoss;
 beforeAll(async () => {
-  boss = new PgBoss({ connectionString: TEST_URL });
+  boss = new PgBoss(pgBossOptions(TEST_URL));
   boss.on("error", () => {});
   await boss.start();
   await createQueues(boss);
 });
 afterAll(async () => {
-  await boss.stop({ graceful: false, wait: false });
+  await boss.stop({ graceful: false });
 });
 
 describe("worker queues", () => {
+  it("constructs pg-boss for the cutover schema explicitly", () => {
+    expect(PGBOSS_SCHEMA).toBe("pgboss_v48");
+    expect(pgBossOptions("postgres://example.test/authgd")).toMatchObject({
+      connectionString: "postgres://example.test/authgd",
+      schema: "pgboss_v48",
+    });
+  });
+
+  it("never sends immutable fields to updateQueue and refuses a wrong installed policy", async () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const fake = {
+      createQueue: vi.fn(async () => {}),
+      updateQueue: vi.fn(async (_name: string, options: Record<string, unknown>) => {
+        updates.push(options);
+        if ("policy" in options || "partition" in options || "name" in options) {
+          throw new Error("queue policy cannot be changed after creation");
+        }
+      }),
+      getQueue: vi.fn(async (name: string) => {
+        if (name === QUEUES.deadLetter)
+          return { name, policy: "standard", partition: false, deadLetter: null };
+        return {
+          name,
+          policy: name === QUEUES.contacts ? "standard" : "short",
+          partition: false,
+        };
+      }),
+    } as unknown as PgBoss;
+
+    await expect(createQueues(fake)).rejects.toThrow(
+      /contacts.*policy.*cannot be changed/i,
+    );
+    expect(updates.every((options) => !("policy" in options))).toBe(true);
+    expect(updates.every((options) => !("partition" in options))).toBe(true);
+    expect(updates.every((options) => !("name" in options))).toBe(true);
+  });
+
   it.each([QUEUES.fleetSource, QUEUES.fleetAutomatic])(
     "%s cadence is neither cron nor generic 60-second retry, including after startup repair",
     async (queue) => {
       await boss.updateQueue(queue, {
-        name: queue,
         retryLimit: 5,
         retryDelay: 60,
         retryBackoff: true,
@@ -32,7 +69,7 @@ describe("worker queues", () => {
         retryDelay: 0,
         retryBackoff: false,
         expireInSeconds: 30,
-        retentionMinutes: 1,
+        retentionSeconds: 60,
       });
       await scheduleJobs(boss);
       expect((await boss.getSchedules()).some((s) => s.name === queue)).toBe(false);
@@ -81,26 +118,26 @@ describe("worker queues", () => {
     });
   });
 
-  it("repairs stale queue settings on startup (createQueue alone is ON CONFLICT DO NOTHING)", async () => {
-    // pg-boss's Queue type requires name even on updateQueue
-    await boss.updateQueue(QUEUES.contacts, {
-      name: QUEUES.contacts,
-      policy: "standard",
-      retryLimit: 1,
-      retryDelay: 1,
-      retryBackoff: false,
-    });
-    await createQueues(boss);
-    const q = await boss.getQueue(QUEUES.contacts);
-    expect(q?.policy).toBe("short");
-    expect(q?.retryLimit).toBe(5);
-    expect(q?.deadLetter).toBe(QUEUES.deadLetter);
+  it("refuses to start when an installed queue has the wrong immutable policy", async () => {
+    const { db, pool } = createDb(TEST_URL);
+    try {
+      await db.execute(
+        sql`UPDATE ${sql.identifier(PGBOSS_SCHEMA)}.queue SET policy = 'standard' WHERE name = ${QUEUES.contacts}`,
+      );
+      await expect(createQueues(boss)).rejects.toThrow(
+        /contacts.*policy.*cannot be changed/i,
+      );
+    } finally {
+      await db.execute(
+        sql`UPDATE ${sql.identifier(PGBOSS_SCHEMA)}.queue SET policy = 'short' WHERE name = ${QUEUES.contacts}`,
+      );
+      await pool.end();
+    }
   });
 
   it("refuses to start when the DLQ itself has a dead-letter target (uncleanable)", async () => {
     // Set the one misconfiguration updateQueue cannot repair…
     await boss.updateQueue(QUEUES.deadLetter, {
-      name: QUEUES.deadLetter,
       deadLetter: QUEUES.contacts,
     });
     try {
@@ -110,7 +147,7 @@ describe("worker queues", () => {
       // reruns against the persistent test DB) start clean.
       const { db, pool } = createDb(TEST_URL);
       await db.execute(
-        sql`UPDATE pgboss.queue SET dead_letter = NULL WHERE name = ${QUEUES.deadLetter}`,
+        sql`UPDATE ${sql.identifier(PGBOSS_SCHEMA)}.queue SET dead_letter = NULL WHERE name = ${QUEUES.deadLetter}`,
       );
       await pool.end();
     }

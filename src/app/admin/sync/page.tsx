@@ -151,8 +151,8 @@ export default async function AdminSyncPage({
   // pg-boss's own maintenance heartbeat, not `sync_run`: a job only writes a
   // row when it fires, so that table can't tell "the worker is dead" from
   // "the worker is alive and none of its jobs happened to be due" — this can,
-  // because pg-boss ticks `maintained_on` on a fixed ~120s cadence with no job
-  // involved at all. See `HEARTBEAT_STALE_AFTER_MS` (@/core/health) for the
+  // because pg-boss 12 registers an instance heartbeat on a fixed 30s cadence
+  // with no job involved. See `HEARTBEAT_STALE_AFTER_MS` (@/core/health) for the
   // threshold this replaces, and `workerHeartbeat` (@/services/health) for
   // where the timestamp comes from.
   //

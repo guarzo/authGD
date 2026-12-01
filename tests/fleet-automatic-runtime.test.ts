@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq, isNull, sql } from "drizzle-orm";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
-import PgBoss from "pg-boss";
+import { PgBoss } from "pg-boss";
 import { createDb } from "@/db";
 import {
   character,
@@ -17,6 +17,7 @@ import type { AutomaticTask } from "@/core/fleet-automatic";
 import * as automaticJobs from "@/jobs/fleet-automatic";
 import { createFleetSourceMemory, type FleetSourceDeps } from "@/jobs/fleet-source";
 import { createEsiClient, FLEET_READ_SCOPE } from "@/lib/esi/client";
+import { PGBOSS_SCHEMA, pgBossOptions } from "@/lib/pg-boss";
 import { acknowledgeFleetCapabilities } from "@/services/fleet-device";
 import { transitionFleetSharingMode } from "@/services/fleet-sharing-mode";
 import * as automatic from "@/services/fleet-automatic";
@@ -434,8 +435,8 @@ it.each(["all", "fleet-source"] as const)(
     await enqueueSync(ctx.db, { kind: "fleet-source", sourceId, generation: 1 });
     await enqueueSync(ctx.db, { kind: "job", jobType: "contacts" });
     await withFleetResources(async (own) => {
-      const boss = own(new PgBoss({ connectionString: TEST_URL, max: 5 }), (b) =>
-        b.stop({ graceful: true, wait: true }),
+      const boss = own(new PgBoss(pgBossOptions(TEST_URL, { max: 5 })), (b) =>
+        b.stop({ graceful: true, timeout: 30_000 }),
       );
       const errors: unknown[] = [];
       boss.on("error", (e) => errors.push(e));
@@ -446,7 +447,7 @@ it.each(["all", "fleet-source"] as const)(
         const queue = `${name}-p3-${randomUUID()}`;
         own(queue, async (q) => {
           const jobs = await ctx.db.execute<{ id: string }>(
-            sql`select id from pgboss.job where name=${q}`,
+            sql`select id from ${sql.identifier(PGBOSS_SCHEMA)}.job where name=${q}`,
           );
           if (jobs.rows.length)
             await boss.deleteJob(
@@ -458,11 +459,10 @@ it.each(["all", "fleet-source"] as const)(
         const policy = await boss.getQueue(name);
         expect(policy).not.toBeNull();
         await boss.createQueue(queue, {
-          name: queue,
           policy: policy!.policy,
           retryLimit: policy!.retryLimit ?? 5,
           expireInSeconds: policy!.expireInSeconds ?? 900,
-          retentionMinutes: policy!.retentionMinutes ?? 60,
+          retentionSeconds: policy!.retentionSeconds ?? 60,
         });
         names.set(name, queue);
       }
@@ -561,7 +561,9 @@ async function withRuntime<T>(
   });
 }
 async function runtime(deps: FleetSourceDeps) {
-  const boss = new PgBoss({ connectionString: TEST_URL, max: 5 });
+  const boss = new PgBoss(
+    pgBossOptions(TEST_URL, { max: 5, superviseIntervalSeconds: 1 }),
+  );
   const errors: unknown[] = [];
   boss.on("error", (e) => errors.push(e));
   const names = new Map<string, string>();
@@ -586,12 +588,12 @@ async function runtime(deps: FleetSourceDeps) {
           async () =>
             (
               await ctx.db.execute<{ n: number }>(
-                sql`select count(*)::int as n from pgboss.job where name=${q} and state='active'`,
+                sql`select count(*)::int as n from ${sql.identifier(PGBOSS_SCHEMA)}.job where name=${q} and state='active'`,
               )
             ).rows[0].n === 0,
         );
         const jobs = await ctx.db.execute<{ id: string }>(
-          sql`select id from pgboss.job where name=${q}`,
+          sql`select id from ${sql.identifier(PGBOSS_SCHEMA)}.job where name=${q}`,
         );
         if (jobs.rows.length)
           await boss.deleteJob(
@@ -601,7 +603,7 @@ async function runtime(deps: FleetSourceDeps) {
         await boss.deleteQueue(q);
       }
     } finally {
-      await boss.stop({ graceful: true, wait: true });
+      await boss.stop({ graceful: true, timeout: 30_000 });
       expect(errors).toEqual([]);
     }
   }
@@ -616,11 +618,11 @@ async function runtime(deps: FleetSourceDeps) {
       expect(policy).toMatchObject({
         retryLimit: 0,
         expireInSeconds: 30,
-        retentionMinutes: 1,
+        retentionSeconds: 60,
         deadLetter: null,
       });
       const { deadLetter: _deadLetter, ...options } = policy;
-      await boss.createQueue(queue, { ...options, name: queue });
+      await boss.createQueue(queue, options);
       if (name === QUEUES.fleetAutomatic) {
         await scheduler.startFleetAutomaticWork(
           boss,
@@ -866,19 +868,16 @@ it("actual 30s pg-boss expiry/offWork retains both original token CAS promises, 
               ?.state === "failed",
           35000,
         );
-        await until(async () =>
-          ["failed", "completed"].includes(
-            (await r.boss.getJobById(r.names.get("fleet-automatic")!, secondJob.id!))
-              ?.state ?? "",
-          ),
-        );
-        expect(r.originals.filter((k) => k === "fleet-automatic")).toHaveLength(1);
+        // pg-boss 12 keeps the original worker callback in flight after database
+        // supervision expires its claim. With local concurrency one, the second
+        // job remains queued rather than being handed to a wrapper that can no
+        // longer admit discovery. This is the safe v12 equivalent of the old
+        // framework-side timeout release.
+        await new Promise((resolve) => setTimeout(resolve, 1_100));
         expect(
           await r.boss.getJobById(r.names.get("fleet-automatic")!, secondJob.id!),
-        ).toMatchObject({
-          state: "failed",
-          output: { message: "fleet_automatic_job_failed" },
-        });
+        ).toMatchObject({ state: "created" });
+        expect(r.originals.filter((k) => k === "fleet-automatic")).toHaveLength(1);
         expect((await candidate(99003)).claimGeneration).toBe(0);
         expect(p.requests).toEqual(["token"]);
         expect(other.requests).toEqual([]);
@@ -1167,8 +1166,8 @@ it("replacing stopped worker owners consumes a retained real pg-boss job with fr
     ).toMatchObject({ state: "created" });
     expect((await ctx.db.select().from(outbox))[0].dispatchedAt).not.toBeNull();
     const fresh = own(createDb(TEST_URL), ({ pool }) => pool.end());
-    const nextBoss = own(new PgBoss({ connectionString: TEST_URL, max: 5 }), (b) =>
-      b.stop({ graceful: true, wait: true }),
+    const nextBoss = own(new PgBoss(pgBossOptions(TEST_URL, { max: 5 })), (b) =>
+      b.stop({ graceful: true, timeout: 30_000 }),
     );
     const errors: unknown[] = [];
     nextBoss.on("error", (e) => errors.push(e));
@@ -1320,7 +1319,7 @@ it("continuous finite 50-character discovery cohort actually claims every candid
           .from(fleetAutomaticCandidate)
           .where(eq(fleetAutomaticCandidate.accountId, p.account.id));
         const queued = await ctx.db.execute<{ n: number }>(
-          sql`select count(*)::int as n from pgboss.job where name=${r.names.get("fleet-automatic")!} and state='created'`,
+          sql`select count(*)::int as n from ${sql.identifier(PGBOSS_SCHEMA)}.job where name=${r.names.get("fleet-automatic")!} and state='created'`,
         );
         const renewals = new Map<number, Set<unknown>>();
         for (const s of r.sent.filter((s) => s.queue === "fleet-automatic")) {
@@ -1401,8 +1400,8 @@ it("a first task storage failure cannot complete or fail away an unattempted val
     }
   };
   await withFleetResources(async (own) => {
-    const boss = own(new PgBoss({ connectionString: TEST_URL, max: 5 }), (b) =>
-      b.stop({ graceful: true, wait: true }),
+    const boss = own(new PgBoss(pgBossOptions(TEST_URL, { max: 5 })), (b) =>
+      b.stop({ graceful: true, timeout: 30_000 }),
     );
     const errors: unknown[] = [];
     boss.on("error", (e) => errors.push(e));
@@ -1414,12 +1413,12 @@ it("a first task storage failure cannot complete or fail away an unattempted val
         async () =>
           (
             await ctx.db.execute<{ n: number }>(
-              sql`select count(*)::int as n from pgboss.job where name=${q} and state='active'`,
+              sql`select count(*)::int as n from ${sql.identifier(PGBOSS_SCHEMA)}.job where name=${q} and state='active'`,
             )
           ).rows[0].n === 0,
       );
       const rows = await ctx.db.execute<{ id: string }>(
-        sql`select id from pgboss.job where name=${q}`,
+        sql`select id from ${sql.identifier(PGBOSS_SCHEMA)}.job where name=${q}`,
       );
       if (rows.rows.length)
         await boss.deleteJob(
@@ -1429,7 +1428,7 @@ it("a first task storage failure cannot complete or fail away an unattempted val
       await boss.deleteQueue(q);
     });
     const { deadLetter: _dlq, ...policy } = (await boss.getQueue("fleet-automatic"))!;
-    await boss.createQueue(q, { ...policy, name: q });
+    await boss.createQueue(q, policy);
     const owner = own(scheduler.createFleetSourceOwner(), (o) => o.drain());
     own(boss, (b) => b.offWork(q));
     own(owner, (o) => {
@@ -1486,8 +1485,8 @@ it("a first task storage failure cannot complete or fail away an unattempted val
 
 it("automatic queue startup repairs short retry0 expiry30 retention60 without a DLQ", async () => {
   await withFleetResources(async (own) => {
-    const boss = own(new PgBoss({ connectionString: TEST_URL, max: 5 }), (b) =>
-      b.stop({ graceful: true, wait: true }),
+    const boss = own(new PgBoss(pgBossOptions(TEST_URL, { max: 5 })), (b) =>
+      b.stop({ graceful: true, timeout: 30_000 }),
     );
     const errors: unknown[] = [];
     boss.on("error", (e) => errors.push(e));
@@ -1499,22 +1498,21 @@ it("automatic queue startup repairs short retry0 expiry30 retention60 without a 
       retryDelay: 0,
       retryBackoff: false,
       expireInSeconds: 30,
-      retentionMinutes: 1,
+      retentionSeconds: 60,
       deadLetter: null,
     });
     await boss.updateQueue("fleet-automatic", {
-      name: "fleet-automatic",
       retryLimit: 5,
       retryDelay: 60,
       retryBackoff: true,
       expireInSeconds: 300,
-      retentionMinutes: 5,
+      retentionSeconds: 300,
     });
     await createQueues(boss);
     expect(await boss.getQueue("fleet-automatic")).toMatchObject({
       retryLimit: 0,
       expireInSeconds: 30,
-      retentionMinutes: 1,
+      retentionSeconds: 60,
     });
     expect(errors).toEqual([]);
   });

@@ -41,6 +41,138 @@ Postgres, so the check is the gate, not a formality.
 `TOKEN_ENCRYPTION_KEY`: `openssl rand -base64 32`. Rotating it invalidates
 every stored EVE refresh token (members re-auth); treat it as unrotatable.
 
+## pg-boss 10 → 12 cutover
+
+This is a planned, operator-run cutover from the retained schema-24 `pgboss`
+installation to schema-48 `pgboss_v48`. The release is safe to auto-deploy while
+the worker is stopped: the new worker reads the Drizzle cutover ledger before it
+constructs pg-boss. A missing or pending receipt makes that worker exit 0 without
+creating `pgboss_v48`, registering schedules or dispatching outbox rows.
+
+Do not run this command during an ordinary deploy. A database snapshot is still a
+last-resort recovery point, not the normal rollback path.
+
+### Forward cutover
+
+1. Confirm the rehearsal receipt for the exact candidate image. Run the migration
+   rehearsal from this PR and retain its test output: copied and send-it hashes/counts
+   reconcile, all copied active rows were supervised, rollback skipped completed
+   work, and typecheck/lint/format/build/tests are green for that image. Also record
+   the currently running release/image identifier from `fly releases -a authgd`
+   and `fly machines list -a authgd`; rollback requires that exact pre-cutover
+   image.
+2. Scale the single worker to zero and wait until its machine has stopped. The web
+   process stays available; it can continue app writes and add outbox rows, but it
+   does not call pg-boss. Confirm on `fly machines list -a authgd` that no worker
+   machine is started. Take a fresh normal managed-database snapshot immediately
+   before merge/copy; do not accept a recovery point whose age is unknown.
+3. Merge the implementation PR. `main` auto-deploys; no separate `fly deploy` is
+   part of this runbook. The release command creates the cutover-ledger tables. On
+   a first cutover with no ledger, confirm the fixed
+   `pg-boss cutover pending; worker remains stopped` exit. After a previous
+   `rollback_committed`, a v12 worker instead fails loudly and uses the normal
+   boot-failure alert/restart path; keep the process group at zero until step 4
+   completes. If scale-to-zero removed every worker machine, neither line will
+   appear. A clean pending-gate exit is not a restart request.
+4. From an authenticated Fly SSH session on a newly deployed web machine, run:
+
+   ```bash
+   npm run pgboss:cutover -- worker=0
+   ```
+
+   The literal argument is the operator's confirmation. The command separately
+   acquires its advisory cutover lock, rejects any remaining pg-boss connection in
+   the current database, verifies source schema 24, installs target schema 48, and
+   prints one count-only JSON result. A mismatch, refusal or non-zero exit leaves
+   the gate closed; do not start the worker. Before `cutover_ready`, the command is
+   resumable: it verifies the current worker-zero state and rebuilds a disposable
+   target copy from schema 24 if that source changed since an earlier interrupted
+   attempt. Correct the named precondition and run the identical command again.
+5. Inspect the result. In `fly postgres connect -a <pg-app> -d <database>`, run:
+
+   ```sql
+   select phase, source_version, target_version, receipt, updated_at
+     from pg_boss_migration where id = 1;
+   select origin_kind, source_state, target_name, classification, count(*)
+     from pg_boss_migration_job
+    group by origin_kind, source_state, target_name, classification
+    order by 1, 2, 3, 4;
+   ```
+
+   Continue only at `cutover_ready` with source 24, target 48, one mapping for each
+   ordinary/send-it source receipt, and expected classification totals. The receipt
+   contains counts, timings and hashes only; do not proceed if payloads or raw job
+   IDs appear.
+6. Start exactly one v12 worker. If worker count zero left no machine, use
+   `fly scale count worker=1`. If the auto-deployed worker clean-exited and the
+   machine is stopped, run `fly machine start <worker-machine-id>` for that exact
+   machine. Never start the old image alongside v12.
+7. Verify on `fly logs -a authgd` that exactly one worker prints
+   `authGD worker started`. Check the heartbeat and queue depth in the same
+   authenticated Postgres session:
+
+   ```sql
+   select max(heartbeat_on) as heartbeat_on,
+          count(*) filter (
+            where stopped_on is null
+              and heartbeat_on > now() - heartbeat_seconds * 3 * interval '1 second'
+          ) as live
+     from pgboss_v48.instance;
+   select name, state, count(*) from pgboss_v48.job
+    group by name, state order by name, state;
+   ```
+
+   Require `live = 1`, a heartbeat no older than 90 seconds, copied jobs draining,
+   and the public outbox backlog falling. To prove singleton coalescing, use the
+   existing admin Re-run for one scheduled queue twice immediately; the second
+   press must not create a second `created` row for the same global key (an in-flight
+   row may already be `retry`/`active`, depending on timing). Watch
+   logs and the admin sync page for one full occurrence of every hourly/daily/
+   weekly cadence involved, plus one retry or DLQ cycle; this is also the beginning
+   of the eight-day soak.
+8. Retain `pgboss` for at least eight full days after cutover. That covers the
+   existing 30-minute retry/backoff window and every currently defined cron
+   cadence, including the weekly membership recheck. Deleting either schema is a
+   separate, future change; this cutover command never does it.
+
+### Receipt-driven rollback
+
+For every rollback after `cutover_ready`, stop v12 first and keep every worker at
+zero, then run the receipt-driven reverse-copy command from the deployed candidate
+image. This is required even if no v12 handler visibly completed: skipping it
+leaves a valid readiness receipt and a replayable target copy. Never point v10 at
+`pgboss_v48`.
+
+```bash
+npm run pgboss:rollback -- worker=0
+```
+
+Run this on an authenticated web machine over the same Fly SSH path as the forward
+command. The reverse transaction deletes the old live rows represented by the forward
+receipt and replaces them with every live v12 `created`, `retry` or `active` row,
+including jobs created after cutover. A v12 job already `completed`, `cancelled`
+or terminal `failed` is deliberately absent from the reverse live set, so v10
+does not replay it. Active rows are restored as expired attempts so v10 applies
+its normal at-least-once retry/DLQ behavior before handlers run. The command prints
+counts and a hash, never payloads or raw IDs. Scheduled work remains at-least-once:
+if an old send-it row was active at a crash, forwarding it can intentionally repeat
+that tick; app handlers and their singleton keys must absorb that duplicate.
+
+Continue only on `rollback_committed`, verified with the receipt query above. A
+failure before `cutover_ready` is recoverable by rerunning the forward command;
+there is no target worker to roll back yet. Keep `main` from auto-deploying the v12
+image again: revert the implementation merge commit on `main` and let the normal
+auto-deploy restore the exact pre-cutover code before restarting; record the old
+release/image from step 1 as confirmation, not as a substitute for the revert.
+Do not rely on an image-only Fly rollback because a later merge would redeploy v12
+while this ledger remained rolled back. Explicitly run
+`fly scale count worker=1 -a authgd` (unless another approved operator procedure
+recreated that worker), then verify that the old entrypoint starts on schema 24.
+Verify the remaining receipt jobs drain, completed v12 IDs are absent rather than
+replayed, and no `pgboss_v48` connection/query appears in Fly/Postgres logs. A
+code rollback that merely swaps the image is always forbidden; the reverse-copy
+step must complete first.
+
 ## Monitoring
 
 Two public endpoints, deliberately separate:
@@ -767,14 +899,15 @@ in its message, and the webhook is a chat room with a wider audience than
 completed in 60 seconds. This is not belt-and-braces — it covers a failure mode
 path 1 alone could not:
 
-> With **valid config but an unreachable database**, `pg-boss.start()` retries
-> forever. It neither resolves nor rejects, so the worker sits past its startup
-> banner indefinitely. Fly sees a live process and never restarts it,
-> `main().catch()` never runs, and no alert is sent. Verified by pointing
-> `DATABASE_URL` at a dead port: the process ran until killed, silently.
+pg-boss 12's `start({ attempts: 4 })` bounds connection retries, but a late
+connection claim, queue setup or another boot boundary can still outlive the
+worker's own budget. With no watchdog, that process could remain alive without
+ever printing its started banner, so Fly would not engage its restart policy and
+`main().catch()` could not alert.
 
-With the watchdog it exits 1 after 60s, which both engages the restart policy
-and fires the boot-failure webhook.
+With the watchdog it exits 1 after 60s, which both engages the restart policy and
+fires the boot-failure webhook. The explicit `attempts` bound remains the first
+failure path; the timer covers later or wedged setup.
 
 If you ever add slow work to `main()` — a large backfill, a warm-up query —
 raise this constant or move that work behind `boss.work()`, or a healthy worker

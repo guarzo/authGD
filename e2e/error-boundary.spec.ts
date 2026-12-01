@@ -218,7 +218,7 @@ test("the boundary keeps an admin inside the admin section", async ({
   // back on an unknown `sort`, `/admin/audit` guards `before` with
   // `Number.isFinite` — so there is no URL that makes one of them throw, which
   // is the app being right rather than a gap. Same technique as the payouts
-  // tests above: `/admin/sync` also reads `pgboss.version` for its worker
+  // tests above: `/admin/sync` also reads pg-boss's v12 instance table for its worker
   // heartbeat, but that read is deliberately fail-open (`workerHeartbeat`,
   // @/services/health — a missing relation resolves to `{status: "never"}`
   // rather than throwing), so `sync_run` is still the one table whose absence takes the
