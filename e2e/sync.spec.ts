@@ -766,11 +766,18 @@ test("the worker line reports liveness, and a dead worker says so", async ({
 }) => {
   await asAdmin(context);
   await seedRuns();
-  await setHeartbeat(ago(30_000));
+  const heartbeatAt = ago(30_000);
+  await setHeartbeat(heartbeatAt);
   await page.goto("/admin/sync");
 
   const worker = page.locator(".worker");
-  await expect(worker).toHaveText(/worker · alive, checked in (3[0-9]|[4-8][0-9])s ago/);
+  const workerText = await worker.innerText();
+  const ageMatch = workerText.match(/worker · alive, checked in (\d+)s ago/);
+  expect(ageMatch).not.toBeNull();
+  const renderedAge = Number(ageMatch![1]);
+  const elapsed = Math.floor((Date.now() - heartbeatAt.getTime()) / 1000);
+  expect(renderedAge).toBeGreaterThanOrEqual(30);
+  expect(renderedAge).toBeLessThanOrEqual(elapsed + 2);
   // Healthy is a quiet line, not a notice.
   await expect(page.locator(".notice--bad")).toHaveCount(0);
 
