@@ -1324,6 +1324,7 @@ export const pgBossMigrationJob = pgTable(
     sourceState: text("source_state").notNull(),
     targetId: uuid("target_id"),
     targetName: text("target_name"),
+    targetKeepUntil: timestamp("target_keep_until", { withTimezone: true }),
     classification: text("classification")
       .$type<"copied" | "forwarded" | "coalesced" | "supervised" | "rollback_skipped">()
       .notNull(),

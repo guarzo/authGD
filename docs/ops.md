@@ -133,7 +133,9 @@ last-resort recovery point, not the normal rollback path.
 8. Retain `pgboss` for at least eight full days after cutover. That covers the
    existing 30-minute retry/backoff window and every currently defined cron
    cadence, including the weekly membership recheck. Deleting either schema is a
-   separate, future change; this cutover command never does it.
+   separate, future change. The command never deletes `pgboss`; before
+   `cutover_ready` it may drop and recreate the disposable `pgboss_v48` target when
+   repairing an interrupted copy.
 
 ### Receipt-driven rollback
 

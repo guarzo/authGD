@@ -118,6 +118,36 @@ describe("worker queues", () => {
     });
   });
 
+  it("repairs mutable retry and dead-letter settings without touching immutable fields", async () => {
+    await boss.updateQueue(QUEUES.contacts, {
+      retryLimit: 1,
+      retryDelay: 1,
+      retryBackoff: false,
+      deadLetter: null,
+    });
+    await boss.updateQueue(QUEUES.fleetSource, {
+      retryLimit: 3,
+      retryDelay: 15,
+      retryBackoff: true,
+      deadLetter: QUEUES.contacts,
+    });
+
+    await createQueues(boss);
+
+    expect(await boss.getQueue(QUEUES.contacts)).toMatchObject({
+      retryLimit: 5,
+      retryDelay: 60,
+      retryBackoff: true,
+      deadLetter: QUEUES.deadLetter,
+    });
+    expect(await boss.getQueue(QUEUES.fleetSource)).toMatchObject({
+      retryLimit: 0,
+      retryDelay: 0,
+      retryBackoff: false,
+      deadLetter: null,
+    });
+  });
+
   it("refuses to start when an installed queue has the wrong immutable policy", async () => {
     const { db, pool } = createDb(TEST_URL);
     try {

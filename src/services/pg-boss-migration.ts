@@ -161,8 +161,12 @@ async function sourceSnapshot(client: PoolClient): Promise<SourceSnapshot> {
 }
 
 async function currentLedger(client: PoolClient) {
-  const result = await client.query<{ phase: Phase; source_fingerprint: string | null }>(`
-    select phase, source_fingerprint from pg_boss_migration where id = 1
+  const result = await client.query<{
+    phase: Phase;
+    source_fingerprint: string | null;
+    receipt: Record<string, unknown>;
+  }>(`
+    select phase, source_fingerprint, receipt from pg_boss_migration where id = 1
   `);
   return result.rows[0] ?? null;
 }
@@ -179,8 +183,13 @@ async function createMigrationBoss(databaseUrl: string): Promise<PgBoss> {
   boss.on("error", (err) => console.error("pg-boss migration error", err));
   boss.on("warning", (warning) => console.warn("pg-boss migration warning", warning));
   await boss.start({ attempts: 1 });
-  await createQueues(boss);
-  return boss;
+  try {
+    await createQueues(boss);
+    return boss;
+  } catch (error) {
+    await boss.stop({ graceful: false }).catch(() => undefined);
+    throw error;
+  }
 }
 
 async function copyOrdinary(client: PoolClient): Promise<void> {
@@ -269,7 +278,7 @@ async function copySendIt(client: PoolClient, source: SourceJob): Promise<string
   const q = queue.rows[0];
   const options = targetDefaults(payload);
   const data = payload.data && typeof payload.data === "object" ? payload.data : null;
-  const inserted = await client.query<{ id: string }>(
+  const inserted = await client.query<{ id: string; keep_until: string }>(
     `insert into ${PGBOSS_SCHEMA}.job (
        id, name, data, state, priority, retry_limit, retry_count, retry_delay,
        retry_backoff, start_after, singleton_key, singleton_on, expire_seconds,
@@ -281,7 +290,7 @@ async function copySendIt(client: PoolClient, source: SourceJob): Promise<string
          to_timestamp(floor(extract(epoch from now()) / $10::int) * $10::int) at time zone 'UTC'
        end,
        $11, $13, now(), coalesce($16::timestamptz, now() + ($12 * interval '1 second')), $14, $15
-     ) on conflict do nothing returning id`,
+     ) on conflict do nothing returning id::text, keep_until::text`,
     [
       randomUUID(),
       payload.name,
@@ -303,24 +312,32 @@ async function copySendIt(client: PoolClient, source: SourceJob): Promise<string
   );
 
   let targetId = inserted.rows[0]?.id;
-  if (!targetId && options.singletonKey) {
-    const existing = await client.query<{ id: string }>(
-      `select id::text from ${PGBOSS_SCHEMA}.job
-        where name = $1 and singleton_key = $2 and state = 'created' order by created_on limit 1`,
+  let targetKeepUntil = inserted.rows[0]?.keep_until;
+  if (!targetId) {
+    const existing = await client.query<{ id: string; keep_until: string }>(
+      `select id::text, keep_until::text from ${PGBOSS_SCHEMA}.job
+        where name = $1
+          and coalesce(singleton_key, '') = coalesce($2::text, '')
+          and state = 'created'
+        order by created_on limit 1`,
       [payload.name, options.singletonKey],
     );
     targetId = existing.rows[0]?.id;
+    targetKeepUntil = existing.rows[0]?.keep_until;
   }
-  if (!targetId) throw new Error(`send-it ${source.id} could not be accounted for`);
+  if (!targetId || !targetKeepUntil)
+    throw new Error(`send-it ${source.id} could not be accounted for`);
   await client.query(
     `insert into pg_boss_migration_job (
-       source_id, origin_kind, source_name, source_state, target_id, target_name, classification
-     ) values ($1, 'send-it', '__pgboss__send-it', $2, $3, $4, $5)`,
+       source_id, origin_kind, source_name, source_state, target_id, target_name,
+       target_keep_until, classification
+     ) values ($1, 'send-it', '__pgboss__send-it', $2, $3, $4, $5::timestamptz, $6)`,
     [
       source.id,
       source.state,
       targetId,
       payload.name,
+      targetKeepUntil,
       inserted.rows[0] ? "forwarded" : "coalesced",
     ],
   );
@@ -495,6 +512,16 @@ export async function runPgBossCutover(
            and j.state in ('created', 'retry', 'active')
       `);
       await client.query(`
+        update ${PGBOSS_SCHEMA}.queue q
+           set monitor_on = null
+          where exists (
+            select 1 from pg_boss_migration_job m
+             where m.origin_kind = 'ordinary'
+               and m.source_state = 'active'
+               and m.target_name = q.name
+          )
+      `);
+      await client.query(`
         update ${PGBOSS_SCHEMA}.job j
            set started_on = now() - (j.expire_seconds + 1) * interval '1 second'
           from pg_boss_migration_job m
@@ -521,10 +548,22 @@ export async function runPgBossCutover(
       supervisionMs = Math.round(performance.now() - supervisionStarted);
       await client.query(`
         update ${PGBOSS_SCHEMA}.job target
-           set keep_until = source.keep_until
+           set keep_until = case
+             when target.state = 'retry' then
+               target.start_after + (source.keep_until - source.start_after)
+             else source.keep_until
+           end
           from pg_boss_migration_job mapping
           join ${PGBOSS_OLD_SCHEMA}.job source on source.id = mapping.source_id
          where mapping.origin_kind = 'ordinary'
+           and mapping.target_id = target.id
+      `);
+      await client.query(`
+        update ${PGBOSS_SCHEMA}.job target
+           set keep_until = mapping.target_keep_until
+          from pg_boss_migration_job mapping
+         where mapping.origin_kind = 'send-it'
+           and mapping.target_keep_until is not null
            and mapping.target_id = target.id
       `);
       await client.query(
@@ -577,6 +616,15 @@ export async function runPgBossRollback(
   return withCutoverLock(options.databaseUrl, async (client) => {
     await assertOldWorkerStopped(client);
     const ledger = await currentLedger(client);
+    if (ledger?.phase === "rollback_committed") {
+      const count = Number(ledger.receipt.rollbackLive ?? 0);
+      return {
+        phase: "rollback_committed",
+        copied: count,
+        forwarded: 0,
+        noOp: true,
+      };
+    }
     if (!ledger || ledger.phase !== "cutover_ready") {
       throw new Error("rollback requires a cutover_ready receipt");
     }

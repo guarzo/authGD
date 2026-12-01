@@ -70,10 +70,27 @@ describe("worker cutover gate", () => {
       },
     );
     expect(result.stdout).toContain("pg-boss cutover pending");
+    expect(result.stderr).toBe("");
     const schema = await ctx.db.execute(
       sql`select 1 from information_schema.schemata where schema_name = ${PGBOSS_SCHEMA}`,
     );
     expect(schema.rows).toHaveLength(0);
+  });
+
+  it("makes a rolled-back v12 worker exit non-zero", async () => {
+    await ctx.db.insert(pgBossMigration).values({ phase: "rollback_committed" });
+    await expect(
+      exec(process.execPath, ["--import", "tsx", "src/worker/index.ts"], {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          ...BASE_ENV,
+          DATABASE_URL: TEST_URL,
+          SYNC_MODE: "dry-run",
+        },
+        timeout: 10_000,
+      }),
+    ).rejects.toMatchObject({ code: 1 });
   });
 
   it("does not collapse a ledger read failure into pending", async () => {

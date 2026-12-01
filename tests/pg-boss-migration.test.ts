@@ -27,101 +27,115 @@ async function seedV10(bulkJobs = 0) {
   const boss = new PgBoss10({ connectionString: TEST_URL });
   boss.on("error", () => {});
   await boss.start();
-  for (const definition of queueDefinitions()) {
-    const options = { ...definition.create } as Record<string, unknown>;
-    if (typeof options.retentionSeconds === "number") {
-      options.retentionMinutes = Math.max(1, options.retentionSeconds / 60);
-      delete options.retentionSeconds;
+  try {
+    for (const definition of queueDefinitions()) {
+      const options = { ...definition.create } as Record<string, unknown>;
+      if (typeof options.retentionSeconds === "number") {
+        options.retentionMinutes = Math.max(1, options.retentionSeconds / 60);
+        delete options.retentionSeconds;
+      }
+      await boss.createQueue(definition.name, options as never);
     }
-    await boss.createQueue(definition.name, options as never);
-  }
-  await boss.schedule(
-    QUEUES.contacts,
-    "5 * * * *",
-    { jobType: QUEUES.contacts },
-    {
-      singletonKey: "contacts:all",
-    },
-  );
-
-  const createdId = (await boss.send(
-    QUEUES.contacts,
-    { jobType: "created" },
-    { singletonKey: "migration:created", retryLimit: 4, retryDelay: 7 },
-  ))!;
-  const coalescedId = (await boss.send(
-    QUEUES.membership,
-    { jobType: "already-queued-tick" },
-    { singletonKey: "membership:all" },
-  ))!;
-  await ctx.db.execute(
-    sql`update pgboss.job set keep_until = now() - interval '1 second' where id = ${createdId}`,
-  );
-  const retryId = (await boss.send(
-    QUEUES.membership,
-    { jobType: "retry" },
-    { singletonKey: "migration:retry", retryLimit: 5, retryDelay: 11 },
-  ))!;
-  await ctx.db.execute(
-    sql`update pgboss.job set state = 'retry', retry_count = 2, start_after = now() + interval '5 minutes' where id = ${retryId}`,
-  );
-
-  const activeId = (await boss.send(
-    QUEUES.discordRoles,
-    { jobType: "active" },
-    { singletonKey: "roles:all", retryLimit: 5 },
-  ))!;
-  const active = await boss.fetch(QUEUES.discordRoles, { batchSize: 1 });
-  expect(active[0]?.id).toBe(activeId);
-  const activePeerId = (await boss.send(
-    QUEUES.discordRoles,
-    { jobType: "active-peer" },
-    { singletonKey: "roles:all" },
-  ))!;
-  const activeDlqId = (await boss.send(
-    QUEUES.location,
-    { jobType: "active-dlq" },
-    { singletonKey: "location:all", retryLimit: 0 },
-  ))!;
-  expect((await boss.fetch(QUEUES.location, { batchSize: 1 }))[0]?.id).toBe(activeDlqId);
-  const deadLetterId = (await boss.send(QUEUES.deadLetter, {
-    jobType: "dead-letter-live",
-  }))!;
-  const sendItId = (await boss.send("__pgboss__send-it", {
-    name: QUEUES.membership,
-    data: { jobType: "pending-tick" },
-    singletonKey: "membership:all",
-  }))!;
-
-  for (let index = 0; index < bulkJobs; index += 1) {
-    await boss.send(
-      QUEUES.purge,
-      { jobType: "rehearsal", index },
-      { singletonKey: `rehearsal:${index}` },
+    await boss.schedule(
+      QUEUES.contacts,
+      "5 * * * *",
+      { jobType: QUEUES.contacts },
+      {
+        singletonKey: "contacts:all",
+      },
     );
-  }
-  const terminalId = (await boss.send(QUEUES.purge, { jobType: "terminal" }))!;
-  await ctx.db.execute(
-    sql`update pgboss.job set state = 'completed', completed_on = now() where id = ${terminalId}`,
-  );
-  await ctx.db.execute(sql`
+
+    const createdId = (await boss.send(
+      QUEUES.contacts,
+      { jobType: "created" },
+      { singletonKey: "migration:created", retryLimit: 4, retryDelay: 7 },
+    ))!;
+    const coalescedId = (await boss.send(
+      QUEUES.membership,
+      { jobType: "already-queued-tick" },
+      { singletonKey: "membership:all" },
+    ))!;
+    await ctx.db.execute(
+      sql`update pgboss.job set keep_until = now() - interval '1 second' where id = ${createdId}`,
+    );
+    const retryId = (await boss.send(
+      QUEUES.membership,
+      { jobType: "retry" },
+      { singletonKey: "migration:retry", retryLimit: 5, retryDelay: 11 },
+    ))!;
+    await ctx.db.execute(
+      sql`update pgboss.job set state = 'retry', retry_count = 2, start_after = now() + interval '5 minutes' where id = ${retryId}`,
+    );
+
+    const activeId = (await boss.send(
+      QUEUES.discordRoles,
+      { jobType: "active" },
+      { singletonKey: "roles:all", retryLimit: 5 },
+    ))!;
+    const active = await boss.fetch(QUEUES.discordRoles, { batchSize: 1 });
+    expect(active[0]?.id).toBe(activeId);
+    const activePeerId = (await boss.send(
+      QUEUES.discordRoles,
+      { jobType: "active-peer" },
+      { singletonKey: "roles:all" },
+    ))!;
+    const activeDlqId = (await boss.send(
+      QUEUES.location,
+      { jobType: "active-dlq" },
+      { singletonKey: "location:all", retryLimit: 0 },
+    ))!;
+    expect((await boss.fetch(QUEUES.location, { batchSize: 1 }))[0]?.id).toBe(
+      activeDlqId,
+    );
+    const deadLetterId = (await boss.send(QUEUES.deadLetter, {
+      jobType: "dead-letter-live",
+    }))!;
+    const sendItId = (await boss.send("__pgboss__send-it", {
+      name: QUEUES.membership,
+      data: { jobType: "pending-tick" },
+      singletonKey: "membership:all",
+    }))!;
+    const unkeyedTargetId = (await boss.send(QUEUES.purge, {
+      jobType: "unkeyed-target",
+    }))!;
+    const unkeyedSendItId = (await boss.send("__pgboss__send-it", {
+      name: QUEUES.purge,
+      data: { jobType: "unkeyed-tick" },
+    }))!;
+
+    for (let index = 0; index < bulkJobs; index += 1) {
+      await boss.send(
+        QUEUES.purge,
+        { jobType: "rehearsal", index },
+        { singletonKey: `rehearsal:${index}` },
+      );
+    }
+    const terminalId = (await boss.send(QUEUES.purge, { jobType: "terminal" }))!;
+    await ctx.db.execute(
+      sql`update pgboss.job set state = 'completed', completed_on = now() where id = ${terminalId}`,
+    );
+    await ctx.db.execute(sql`
     insert into pgboss.archive
     select j.*, now() from pgboss.job j where id = ${terminalId}
   `);
-  await ctx.db.execute(sql`delete from pgboss.job where id = ${terminalId}`);
-  await boss.stop({ graceful: true, wait: true });
+    await ctx.db.execute(sql`delete from pgboss.job where id = ${terminalId}`);
 
-  return {
-    createdId,
-    coalescedId,
-    retryId,
-    activeId,
-    activePeerId,
-    activeDlqId,
-    deadLetterId,
-    sendItId,
-    terminalId,
-  };
+    return {
+      createdId,
+      coalescedId,
+      retryId,
+      activeId,
+      activePeerId,
+      activeDlqId,
+      deadLetterId,
+      sendItId,
+      unkeyedTargetId,
+      unkeyedSendItId,
+      terminalId,
+    };
+  } finally {
+    await boss.stop({ graceful: true, wait: true });
+  }
 }
 
 async function liveIds(schema: string) {
@@ -151,8 +165,8 @@ describe("pg-boss 10 to 12 cutover", () => {
       supervision: expect.any(Number),
       total: expect.any(Number),
     });
-    expect(first.copied).toBe(sourceBefore.length - 1);
-    expect(first.forwarded).toBe(1);
+    expect(first.copied).toBe(sourceBefore.length - 2);
+    expect(first.forwarded).toBe(2);
 
     const targetRows = await ctx.db.execute<{
       id: string;
@@ -192,14 +206,22 @@ describe("pg-boss 10 to 12 cutover", () => {
 
     const receiptRows = await ctx.db.select().from(pgBossMigrationJob);
     expect(receiptRows).toHaveLength(sourceBefore.length);
-    expect(receiptRows.filter((row) => row.originKind === "send-it")).toEqual([
-      expect.objectContaining({
-        sourceId: seeded.sendItId,
-        targetId: seeded.coalescedId,
-        targetName: QUEUES.membership,
-        classification: "coalesced",
-      }),
-    ]);
+    expect(receiptRows.filter((row) => row.originKind === "send-it")).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sourceId: seeded.sendItId,
+          targetId: seeded.coalescedId,
+          targetName: QUEUES.membership,
+          classification: "coalesced",
+        }),
+        expect.objectContaining({
+          sourceId: seeded.unkeyedSendItId,
+          targetId: seeded.unkeyedTargetId,
+          targetName: QUEUES.purge,
+          classification: "coalesced",
+        }),
+      ]),
+    );
     const [ledger] = await ctx.db.select().from(pgBossMigration);
     expect(ledger.phase).toBe("cutover_ready");
     expect(JSON.stringify(ledger.receipt)).not.toContain("pending-tick");
@@ -217,33 +239,41 @@ describe("pg-boss 10 to 12 cutover", () => {
     );
     target.on("error", () => {});
     await target.start();
-    await scheduleJobs(target);
-    expect(await target.getSchedules()).toHaveLength(11);
-    await ctx.db.insert(outbox).values({
-      payload: { kind: "all" },
-      createdAt: new Date(Date.now() - 9 * 24 * 60 * 60 * 1000),
-      dispatchedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000),
-    });
-    const firstReplay = await runPurgeJob({ db: ctx.db });
-    const secondReplay = await runPurgeJob({ db: ctx.db });
-    expect(firstReplay).toMatchObject({ status: "ok", counts: { outbox: 1 } });
-    expect(secondReplay).toMatchObject({ status: "ok", counts: { outbox: 0 } });
-    expect(await ctx.db.select().from(outbox)).toHaveLength(0);
-    expect(
-      await target.send(
-        QUEUES.membership,
-        { jobType: "duplicate" },
-        {
-          singletonKey: "membership:all",
-        },
-      ),
-    ).toBeNull();
-    const completed = await target.fetch(QUEUES.contacts, { batchSize: 10 });
-    const copied = completed.find((job) => job.id === seeded.createdId);
-    expect(copied).toBeDefined();
-    await target.complete(QUEUES.contacts, copied!.id);
-    const newId = (await target.send(QUEUES.purge, { jobType: "new-v12" }))!;
-    await target.stop({ graceful: true, timeout: 30_000 });
+    let newId = "";
+    try {
+      await scheduleJobs(target);
+      expect(await target.getSchedules()).toHaveLength(11);
+      await ctx.db.insert(outbox).values({
+        payload: { kind: "all" },
+        createdAt: new Date(Date.now() - 9 * 24 * 60 * 60 * 1000),
+        dispatchedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000),
+      });
+      const firstReplay = await runPurgeJob({ db: ctx.db });
+      const secondReplay = await runPurgeJob({ db: ctx.db });
+      expect(firstReplay).toMatchObject({ status: "ok", counts: { outbox: 1 } });
+      expect(secondReplay).toMatchObject({ status: "ok", counts: { outbox: 0 } });
+      expect(await ctx.db.select().from(outbox)).toHaveLength(0);
+      expect(
+        await target.send(
+          QUEUES.membership,
+          { jobType: "duplicate" },
+          {
+            singletonKey: "membership:all",
+          },
+        ),
+      ).toBeNull();
+      const completed = await target.fetch(QUEUES.contacts, { batchSize: 10 });
+      const copied = completed.find((job) => job.id === seeded.createdId);
+      expect(copied).toBeDefined();
+      await target.complete(QUEUES.contacts, copied!.id);
+      newId = (await target.send(
+        QUEUES.purge,
+        { jobType: "new-v12" },
+        { singletonKey: "new-v12" },
+      ))!;
+    } finally {
+      await target.stop({ graceful: true, timeout: 30_000 });
+    }
 
     const rollbackStarted = performance.now();
     const rollback = await runPgBossRollback({
@@ -255,6 +285,12 @@ describe("pg-boss 10 to 12 cutover", () => {
       `[pg-boss migration rehearsal] sourceLive=${sourceBefore.length} cutoverMs=${cutoverMs} copyMs=${first.timingsMs?.copy} sendItMs=${first.timingsMs?.sendIt} supervisionMs=${first.timingsMs?.supervision} rollbackMs=${rollbackMs}`,
     );
     expect(rollback.phase).toBe("rollback_committed");
+    await expect(
+      runPgBossRollback({ databaseUrl: TEST_URL, confirmWorkerZero: "worker=0" }),
+    ).resolves.toMatchObject({
+      phase: "rollback_committed",
+      noOp: true,
+    });
     const labelled = await ctx.db.select().from(pgBossMigrationJob);
     expect(
       labelled.find((row) => row.sourceId === seeded.createdId)?.classification,
@@ -273,8 +309,11 @@ describe("pg-boss 10 to 12 cutover", () => {
     const old = new PgBoss10({ connectionString: TEST_URL });
     old.on("error", () => {});
     await old.start();
-    await expect(old.getQueue(QUEUES.membership)).resolves.toBeTruthy();
-    await old.stop({ graceful: true, wait: true });
+    try {
+      await expect(old.getQueue(QUEUES.membership)).resolves.toBeTruthy();
+    } finally {
+      await old.stop({ graceful: true, wait: true });
+    }
 
     const recutover = await runPgBossCutover({
       databaseUrl: TEST_URL,
@@ -312,8 +351,13 @@ describe("pg-boss 10 to 12 cutover", () => {
         });
         brieflyRestarted.on("error", () => {});
         await brieflyRestarted.start();
-        await brieflyRestarted.send(QUEUES.purge, { jobType: "new-v10-after-crash" });
-        await brieflyRestarted.stop({ graceful: true, wait: true });
+        try {
+          await brieflyRestarted.send(QUEUES.purge, {
+            jobType: "new-v10-after-crash",
+          });
+        } finally {
+          await brieflyRestarted.stop({ graceful: true, wait: true });
+        }
       }
 
       const resumed = await runPgBossCutover({
