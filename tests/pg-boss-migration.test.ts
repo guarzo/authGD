@@ -110,7 +110,12 @@ async function seedV10(bulkJobs = 0) {
         { singletonKey: `rehearsal:${index}` },
       );
     }
-    const terminalId = (await boss.send(QUEUES.purge, { jobType: "terminal" }))!;
+    const terminalId = await boss.send(
+      QUEUES.purge,
+      { jobType: "terminal" },
+      { singletonKey: "migration:terminal" },
+    );
+    expect(terminalId).toBeTruthy();
     await ctx.db.execute(
       sql`update pgboss.job set state = 'completed', completed_on = now() where id = ${terminalId}`,
     );

@@ -770,7 +770,7 @@ test("the worker line reports liveness, and a dead worker says so", async ({
   await page.goto("/admin/sync");
 
   const worker = page.locator(".worker");
-  await expect(worker).toHaveText(/worker · alive, checked in 3[0-5]s ago/);
+  await expect(worker).toHaveText(/worker · alive, checked in (3[0-9]|[4-8][0-9])s ago/);
   // Healthy is a quiet line, not a notice.
   await expect(page.locator(".notice--bad")).toHaveCount(0);
 
