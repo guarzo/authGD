@@ -1283,6 +1283,63 @@ export const fleetPublisherLease = pgTable(
  * Forward migration requires empty telemetry — no receipt-time backfill can
  * invent an original measurement, activity or publication identity.
  */
+export type PgBossMigrationPhase =
+  | "copy_committed"
+  | "supervision_started"
+  | "supervision_committed"
+  | "cutover_ready"
+  | "rollback_committed";
+
+/** One cutover receipt. Missing means the worker must stay gated off. */
+export const pgBossMigration = pgTable(
+  "pg_boss_migration",
+  {
+    id: integer("id").primaryKey().default(1),
+    phase: text("phase").$type<PgBossMigrationPhase>().notNull(),
+    sourceSchema: text("source_schema").notNull().default("pgboss"),
+    targetSchema: text("target_schema").notNull().default("pgboss_v48"),
+    sourceVersion: integer("source_version"),
+    targetVersion: integer("target_version"),
+    sourceFingerprint: text("source_fingerprint"),
+    receipt: jsonb("receipt").$type<Record<string, unknown>>().notNull().default({}),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check("pg_boss_migration_singleton_ck", sql`${t.id} = 1`),
+    check(
+      "pg_boss_migration_phase_ck",
+      sql`${t.phase} IN ('copy_committed', 'supervision_started', 'supervision_committed', 'cutover_ready', 'rollback_committed')`,
+    ),
+  ],
+);
+
+/** Exact identities are internal rollback accounting; published receipts hash them. */
+export const pgBossMigrationJob = pgTable(
+  "pg_boss_migration_job",
+  {
+    sourceId: uuid("source_id").notNull(),
+    originKind: text("origin_kind").$type<"ordinary" | "send-it">().notNull(),
+    sourceName: text("source_name").notNull(),
+    sourceState: text("source_state").notNull(),
+    targetId: uuid("target_id"),
+    targetName: text("target_name"),
+    targetKeepUntil: timestamp("target_keep_until", { withTimezone: true }),
+    classification: text("classification")
+      .$type<"copied" | "forwarded" | "coalesced" | "supervised" | "rollback_skipped">()
+      .notNull(),
+    copiedAt: timestamp("copied_at", { withTimezone: true }).notNull().defaultNow(),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  },
+  (t) => [
+    primaryKey({ columns: [t.sourceId, t.originKind] }),
+    check(
+      "pg_boss_migration_job_kind_ck",
+      sql`${t.originKind} IN ('ordinary', 'send-it')`,
+    ),
+  ],
+);
+
 export const fleetTelemetryRow = pgTable(
   "fleet_telemetry_row",
   {

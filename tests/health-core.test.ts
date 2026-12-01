@@ -51,8 +51,9 @@ describe("evaluateFreshness", () => {
 // before STALE_AFTER_MS's 90 minutes elapse. Pins the exact multiple so a
 // future edit to either constant has to touch this assertion on purpose.
 describe("HEARTBEAT_STALE_AFTER_MS", () => {
-  it("is three heartbeat intervals, and far tighter than STALE_AFTER_MS", () => {
-    expect(HEARTBEAT_STALE_AFTER_MS).toBe(3 * HEARTBEAT_INTERVAL_MS);
+  it("uses three pg-boss 12 instance-heartbeat intervals", () => {
+    expect(HEARTBEAT_INTERVAL_MS).toBe(30_000);
+    expect(HEARTBEAT_STALE_AFTER_MS).toBe(90_000);
     expect(HEARTBEAT_STALE_AFTER_MS).toBeLessThan(STALE_AFTER_MS);
   });
 

@@ -9,11 +9,12 @@ import { join, resolve } from "node:path";
 import { NextRequest } from "next/server";
 import { chromium, type Page } from "@playwright/test";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
-import PgBoss from "pg-boss";
+import { PgBoss } from "pg-boss";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import * as database from "@/db";
 import { fleetSourceIntent, fleetAutomaticConsent } from "@/db/schema";
 import { createEsiClient, FLEET_READ_SCOPE } from "@/lib/esi/client";
+import { pgBossOptions } from "@/lib/pg-boss";
 import { createFleetSourceMemory } from "@/jobs/fleet-source";
 import { acknowledgeFleetCapabilities } from "@/services/fleet-device";
 import { approvePairing } from "@/services/fleet-pairing";
@@ -289,7 +290,7 @@ it("current Api/client -> TLS -> v2 routes/DB/retained jobs: approve combat, aut
       Object.defineProperty(response, "url", { value: url });
       return response;
     };
-    const queue = new PgBoss({ connectionString: TEST_URL, max: 5 });
+    const queue = new PgBoss(pgBossOptions(TEST_URL, { max: 5 }));
     queue.on("error", (e) => errors.push(e));
     const runtime = createFleetSourceOwner();
     let stopTick: undefined | (() => Promise<void>),
@@ -305,7 +306,7 @@ it("current Api/client -> TLS -> v2 routes/DB/retained jobs: approve combat, aut
         }
         await runtime.drain();
       } finally {
-        await queue.stop({ graceful: true, wait: true });
+        await queue.stop({ graceful: true, timeout: 30_000 });
       }
     });
     const deps = {

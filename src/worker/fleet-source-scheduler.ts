@@ -1,4 +1,4 @@
-import type PgBoss from "pg-boss";
+import type { Job, PgBoss } from "pg-boss";
 import type { FleetSourceDeps } from "@/jobs/fleet-source";
 import { QUEUES } from "@/worker/queues";
 import { reserveDueFleetAutomatic } from "@/services/fleet-automatic";
@@ -80,7 +80,7 @@ export async function startFleetAutomaticWork(
   const owned = owner.wrap(
     async (data) => {
       // pg-boss, not a page payload, supplies this bounded array.
-      const jobs = data as PgBoss.Job[];
+      const jobs = data as Job[];
       let failed = false;
       for (const job of jobs) {
         try {

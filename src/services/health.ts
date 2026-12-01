@@ -1,6 +1,7 @@
 import { desc, sql } from "drizzle-orm";
 import type { Dbx } from "@/db";
 import { syncRun } from "@/db/schema";
+import { PGBOSS_SCHEMA } from "@/lib/pg-boss";
 
 /** Cheapest possible proof that a backend is reachable and answering. */
 export async function checkLiveness(dbx: Dbx): Promise<boolean> {
@@ -54,34 +55,15 @@ export type WorkerHeartbeat =
   { status: "ok"; at: Date } | { status: "never" } | { status: "error"; message: string };
 
 /**
- * The most recent instant pg-boss's own maintenance loop touched this
- * database, tagged with why there might be no timestamp — see
- * `WorkerHeartbeat` above.
+ * The newest pg-boss 12 registered-instance heartbeat, excluding instances
+ * that stopped cleanly. This is deliberately not derived from `sync_run`: an
+ * idle worker can be healthy without completing a job, and the instance table
+ * exists specifically to prove process liveness on that boundary.
  *
- * Deliberately not derived from `sync_run`: that table only gains a row when
- * a JOB fires, so it cannot tell "the worker process is dead" from "the
- * worker is alive and none of its jobs happened to be due" — see
- * `HEARTBEAT_STALE_AFTER_MS` in `@/core/health`. `pgboss.version.maintained_on`
- * is written by every worker process's `boss.start()` supervisor loop on a
- * fixed ~120s cadence with no job involved at all, so it is unconditional
- * proof the *process*, not any particular queue, is alive.
- *
- * A single row lives in `pgboss.version` in the steady state, but the exact
- * cardinality is pg-boss's own implementation detail, not this app's — `max`
- * reads correctly whether there is one row or several.
- *
- * The `pgboss` schema is created by pg-boss itself the first time a worker
- * calls `boss.start()` against this database, not by this app's own Drizzle
- * migrations, so a database no worker has ever touched yet has no such
- * schema at all — undefined_table, Postgres code 42P01. That is the same
- * "no evidence either way" case as an empty table, not a fault, so both fall
- * open to `"never"`. Anything else is caught and returned as `"error"` rather
- * than thrown, matching `checkLiveness`'s own posture toward a database that
- * is unreachable rather than merely young — this is a regression guard, not
- * an oversight: letting a transient DB fault on this auxiliary check reach
- * the page's error boundary would take down the whole `/admin/sync` page
- * over a line that exists to report on the *worker*, not the web process
- * rendering it.
+ * `pgboss_v48` is created only after the cutover gate opens and the worker
+ * starts. Missing schema/table therefore remains `"never"`; connectivity,
+ * permission, and parsing failures remain `"error"` so `/admin/sync` cannot
+ * call an unreadable worker healthy (or absent).
  */
 export async function workerHeartbeat(dbx: Dbx): Promise<WorkerHeartbeat> {
   try {
@@ -90,10 +72,12 @@ export async function workerHeartbeat(dbx: Dbx): Promise<WorkerHeartbeat> {
     // override) on a raw `.execute()` — its schema-typed `.select()` is the
     // only path that maps them to `Date` — so this reads back a string like
     // `2026-08-05 21:54:25.784+00`, not a `Date`, and has to parse it itself.
-    const result = await dbx.execute<{ maintained_on: string | null }>(
-      sql`select max(maintained_on) as maintained_on from pgboss.version`,
+    const result = await dbx.execute<{ heartbeat_on: string | null }>(
+      sql`select max(heartbeat_on) as heartbeat_on
+          from ${sql.identifier(PGBOSS_SCHEMA)}.instance
+          where stopped_on is null`,
     );
-    const raw = result.rows[0]?.maintained_on;
+    const raw = result.rows[0]?.heartbeat_on;
     if (!raw) return { status: "never" };
     const at = new Date(raw);
     // `"ok"` is a promise this carries a real instant — `evaluateFreshness`
@@ -109,7 +93,7 @@ export async function workerHeartbeat(dbx: Dbx): Promise<WorkerHeartbeat> {
     // catch below, not "no evidence a worker has ever run" — the evidence is
     // sitting right there, just not parseable.
     if (Number.isNaN(at.getTime())) {
-      const message = `pgboss.version.maintained_on was not a parseable timestamp: ${raw}`;
+      const message = `${PGBOSS_SCHEMA}.instance.heartbeat_on was not a parseable timestamp: ${raw}`;
       console.error(message);
       return { status: "error", message };
     }

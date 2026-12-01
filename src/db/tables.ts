@@ -21,6 +21,8 @@ export const MANAGED_TABLES = [
   "oauth_transaction",
   "contact_sync_state",
   "sync_run",
+  "pg_boss_migration",
+  "pg_boss_migration_job",
   "wanderer_acl_observation",
   "audit_log",
   "universe_name",

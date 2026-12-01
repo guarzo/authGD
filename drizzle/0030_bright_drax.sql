@@ -1,0 +1,1 @@
+ALTER TABLE "pg_boss_migration_job" ADD COLUMN "target_keep_until" timestamp with time zone;

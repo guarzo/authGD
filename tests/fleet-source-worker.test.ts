@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createRequire } from "node:module";
-import PgBoss from "pg-boss";
+import { PgBoss } from "pg-boss";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, gte } from "drizzle-orm";
@@ -14,6 +13,7 @@ import {
 } from "@/db/schema";
 import { SHARED_CAPABILITY } from "@/core/fleet-sharing";
 import { createEsiClient, FLEET_READ_SCOPE } from "@/lib/esi/client";
+import { pgBossOptions } from "@/lib/pg-boss";
 import { encryptToken } from "@/lib/crypto";
 import { acknowledgeFleetCapabilities } from "@/services/fleet-device";
 import { controlFleetSource } from "@/services/fleet-source";
@@ -554,30 +554,27 @@ describe("actual source job and ESI parser (synthetic provider only)", () => {
       const queue = `fleet-source-error-${randomUUID()}`;
       const result = withFleetResources(async (own) => {
         const errors = own(createFleetQueueErrorOwner(), (errors) => errors.close());
-        // Fault the fetch promise consumed by the real worker loop. The installed
-        // manager swallows SQL rejections itself; faulting executeSql would never
-        // reach the error event this regression is intended to own.
-        const Manager = createRequire(import.meta.url)("pg-boss/src/manager.js") as {
-          prototype: { fetch(name: string, options: object): Promise<unknown[]> };
-        };
-        // eslint-disable-next-line @typescript-eslint/unbound-method -- The wrapper below explicitly restores the real manager receiver with call(this).
-        const fetch = Manager.prototype.fetch;
+        const boss = own(new PgBoss(pgBossOptions(TEST_URL)), (boss) =>
+          boss.stop({ graceful: true, timeout: 30_000 }),
+        );
+        // Fault the public database adapter at the worker's real fetch boundary.
+        // v12 no longer ships the old package-private CommonJS Manager path.
+        const bossDb = boss.getDb();
+        const executeSql = bossDb.executeSql.bind(bossDb);
         own(
-          vi.spyOn(Manager.prototype, "fetch").mockImplementation(async function (
-            this: typeof Manager.prototype,
-            name,
-            options,
-          ) {
-            if (fault && !injected && name === queue) {
+          vi.spyOn(bossDb, "executeSql").mockImplementation(async (statement, values) => {
+            if (
+              fault &&
+              !injected &&
+              statement.includes("FOR UPDATE OF j SKIP LOCKED") &&
+              statement.includes(`name = '${queue}'`)
+            ) {
               injected = true;
               throw new Error("synthetic private fetch detail");
             }
-            return fetch.call(this, name, options);
+            return executeSql(statement, values);
           }),
           (spy) => spy.mockRestore(),
-        );
-        const boss = own(new PgBoss({ connectionString: TEST_URL }), (boss) =>
-          boss.stop({ graceful: true, wait: true }),
         );
         boss.on("error", () => {
           observedError = true;
@@ -1785,7 +1782,7 @@ describe("actual source job and ESI parser (synthetic provider only)", () => {
   });
   it("actual pg-boss expiry/stop cannot abandon rotated-token settlement or activate an expired first intent", async () => {
     const p = await setup();
-    const boss = new PgBoss({ connectionString: TEST_URL });
+    const boss = new PgBoss(pgBossOptions(TEST_URL));
     const errors: unknown[] = [];
     boss.on("error", (error) => errors.push(error));
     const queue = `fleet-source-expiry-${randomUUID()}`;
@@ -1826,7 +1823,7 @@ describe("actual source job and ESI parser (synthetic provider only)", () => {
       expect(sourceQueue).not.toBeNull();
       const { deadLetter, ...sourceOptions } = sourceQueue!;
       expect(deadLetter).toBeNull();
-      await boss.createQueue(queue, { ...sourceOptions, name: queue });
+      await boss.createQueue(queue, sourceOptions);
       // Regression: old unkeyed work must neither coalesce the intended send
       // nor run this fixture's source through a callback that ignores job.data.
       const residueId = await boss.send(
@@ -1876,7 +1873,7 @@ describe("actual source job and ESI parser (synthetic provider only)", () => {
         state: "failed",
         retryLimit: 0,
         retryCount: 0,
-        output: { message: "handler execution exceeded 1000ms" },
+        output: { message: "handler execution exceeded 1s" },
       });
       owner.stopAdmission();
       await boss.offWork(queue);
@@ -1911,7 +1908,7 @@ describe("actual source job and ESI parser (synthetic provider only)", () => {
         if (jobIds.length) await boss.deleteJob(queue, jobIds);
         await boss.deleteQueue(queue);
       } finally {
-        await boss.stop({ graceful: true, wait: true });
+        await boss.stop({ graceful: true, timeout: 30_000 });
       }
     }
     expect(errors).toEqual([]);

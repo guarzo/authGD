@@ -1,4 +1,4 @@
-import type PgBoss from "pg-boss";
+import { type PgBoss, type Queue, type UpdateQueueOptions } from "pg-boss";
 import { cronFor } from "@/core/schedules";
 
 export const QUEUES = {
@@ -55,64 +55,78 @@ export const SCHEDULED_QUEUES = [
   QUEUES.structureEvents,
 ] as const;
 
+type QueueDefinition = {
+  name: string;
+  create: Omit<Queue, "name">;
+  update: UpdateQueueOptions;
+};
+
+export function queueDefinitions(): QueueDefinition[] {
+  const dlq = {
+    name: QUEUES.deadLetter,
+    create: { ...RETRY },
+    update: { ...RETRY },
+  } satisfies QueueDefinition;
+  const source = [QUEUES.fleetSource, QUEUES.fleetAutomatic].map(
+    (name) =>
+      ({
+        name,
+        create: {
+          policy: "short",
+          retryLimit: 0,
+          retryDelay: 0,
+          retryBackoff: false,
+          expireInSeconds: 30,
+          retentionSeconds: 60,
+        },
+        update: {
+          retryLimit: 0,
+          retryDelay: 0,
+          retryBackoff: false,
+          expireInSeconds: 30,
+          retentionSeconds: 60,
+          deadLetter: null,
+        },
+      }) satisfies QueueDefinition,
+  );
+  const scheduled = SCHEDULED_QUEUES.map(
+    (name) =>
+      ({
+        name,
+        create: { policy: "short", ...RETRY, deadLetter: QUEUES.deadLetter },
+        update: { ...RETRY, deadLetter: QUEUES.deadLetter },
+      }) satisfies QueueDefinition,
+  );
+  return [dlq, ...source, ...scheduled];
+}
+
+/** Create immutable pg-boss shape once, then repair only mutable settings. */
 export async function createQueues(boss: PgBoss): Promise<void> {
-  // Dead-letter queue: retry options apply to jobs SENT to it directly.
-  // Auto-dead-lettered jobs inherit the ORIGINAL job's retry_limit (pg-boss
-  // copies it in the dlq_jobs insert — src/plans.js), so failed ops alerts
-  // retry ~5 times via inheritance from the job queues below.
-  const dlqOptions = { name: QUEUES.deadLetter, ...RETRY };
-  await boss.createQueue(QUEUES.deadLetter, dlqOptions);
-  await boss.updateQueue(QUEUES.deadLetter, dlqOptions);
-  // updateQueue COALESCEs every field, so it can overwrite stale values but
-  // NEVER clear one. The one value we need absent — a dead-letter target on
-  // the DLQ itself, which would bounce alerts elsewhere — is therefore
-  // inspected explicitly, failing startup with the manual fix.
+  for (const definition of queueDefinitions()) {
+    await boss.createQueue(definition.name, definition.create);
+    const installed = await boss.getQueue(definition.name);
+    if (!installed) throw new Error(`queue ${definition.name} is missing after creation`);
+    const expectedPolicy = definition.create.policy ?? "standard";
+    const expectedPartition = definition.create.partition ?? false;
+    if (
+      installed.policy !== expectedPolicy ||
+      installed.partition !== expectedPartition
+    ) {
+      throw new Error(
+        `queue ${definition.name} policy cannot be changed after creation: ` +
+          `expected ${expectedPolicy}/${expectedPartition ? "partitioned" : "shared"}, ` +
+          `found ${installed.policy}/${installed.partition ? "partitioned" : "shared"}`,
+      );
+    }
+    await boss.updateQueue(definition.name, definition.update);
+  }
+
   const dlq = await boss.getQueue(QUEUES.deadLetter);
   if (dlq?.deadLetter) {
     throw new Error(
-      `queue ${QUEUES.deadLetter} has a dead-letter target (${dlq.deadLetter}) ` +
-        `that pg-boss cannot clear via updateQueue; remove it manually: ` +
-        `UPDATE pgboss.queue SET dead_letter = NULL WHERE name = '${QUEUES.deadLetter}'`,
+      `queue ${QUEUES.deadLetter} has a dead-letter target (${dlq.deadLetter}); ` +
+        "remove it before starting the worker",
     );
-  }
-  // Source cadence/recovery belongs to the persisted due scheduler, never the
-  // generic 60-second retry policy or a cron/admin rerun. No error-body DLQ.
-  for (const name of [QUEUES.fleetSource, QUEUES.fleetAutomatic]) {
-    const sourceOptions = {
-      name,
-      policy: "short" as const,
-      retryLimit: 0,
-      retryDelay: 0,
-      retryBackoff: false,
-      expireInSeconds: 30,
-      retentionMinutes: 1,
-    };
-    await boss.createQueue(name, sourceOptions);
-    await boss.updateQueue(name, sourceOptions);
-    if ((await boss.getQueue(name))?.deadLetter)
-      throw new Error(
-        name === QUEUES.fleetSource
-          ? "fleet_source_queue_has_dead_letter"
-          : "fleet_automatic_queue_has_dead_letter",
-      );
-  }
-  for (const name of SCHEDULED_QUEUES) {
-    // policy "short": singletonKey uniqueness only exists under this policy
-    // (pg-boss job_i1 partial index) — standard queues ignore singletonKey.
-    // Final-retry failures dead-letter into ops-dead-letter → ops webhook.
-    const options = {
-      name,
-      policy: "short" as const,
-      ...RETRY,
-      deadLetter: QUEUES.deadLetter,
-    };
-    // createQueue is ON CONFLICT DO NOTHING: an existing queue keeps stale
-    // settings, so updateQueue repairs configuration on every startup. The
-    // repair guarantee is limited to fields we SET — job queues pass every
-    // managed field with a non-null value, so all of them are repaired; only
-    // clearing a value is impossible (see the DLQ inspection above).
-    await boss.createQueue(name, options);
-    await boss.updateQueue(name, options);
   }
 }
 

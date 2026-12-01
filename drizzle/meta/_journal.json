@@ -204,6 +204,20 @@
       "when": 1796063252181,
       "tag": "0028_early_thunderbolt",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1796115504856,
+      "tag": "0029_previous_carmella_unuscione",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1796144171431,
+      "tag": "0030_bright_drax",
+      "breakpoints": true
     }
   ]
 }

@@ -10,42 +10,21 @@
  */
 import { expect, test } from "@playwright/test";
 import { sql } from "drizzle-orm";
+import { PgBoss } from "pg-boss";
 import { auditLog, outbox, syncRun } from "../src/db/schema";
 import { JOB_CRON } from "../src/core/schedules";
+import { PGBOSS_SCHEMA, pgBossOptions } from "../src/lib/pg-boss";
+import { TEST_DATABASE_URL } from "./env";
 import { resetDb, seedMember, sessionCookieFor, testDb } from "./helpers";
 
 const { db, pool } = testDb();
 
-/**
- * Whether `setHeartbeat` built the pgboss objects, and so whether this file is
- * the one that has to remove them.
- *
- * Deleting the sentinel row is not enough on its own. `resetDb` truncates this
- * app's tables and pgboss is not one of them, so what this file creates outlives
- * it — and an existing-but-empty `pgboss.version` is worse to leave behind than
- * the fake row, because `boss.start()` reads that table to decide whether its
- * schema is already installed and an empty one sends it down the migrate path
- * for tables it never created. Restore what was here; drop what was not.
- */
-const pgboss = {
-  probed: false,
-  createdSchema: false,
-  createdVersionTable: false,
-  hadRow: false,
-};
+let heartbeatBoss: PgBoss | undefined;
 
 test.afterAll(async () => {
   try {
-    if (pgboss.createdSchema) {
-      await db.execute(sql`drop schema pgboss cascade`);
-    } else if (pgboss.createdVersionTable) {
-      await db.execute(sql`drop table pgboss.version`);
-    } else if (pgboss.probed && !pgboss.hadRow) {
-      await db.execute(sql`delete from pgboss.version where version = 999999`);
-    }
+    await heartbeatBoss?.stop({ graceful: false });
   } finally {
-    // Always, whatever the cleanup did: a leaked pool hangs the run on open
-    // handles instead of reporting whatever the tests actually found.
     await pool.end();
   }
 });
@@ -122,61 +101,34 @@ async function asAdmin(context: import("@playwright/test").BrowserContext) {
   return admin;
 }
 
-/**
- * Controls the worker-liveness signal the top-of-page line and its alarm
- * Notice now read (`workerHeartbeat`, @/services/health): pg-boss's own
- * `pgboss.version.maintained_on`, not `sync_run` — see the "the worker line
- * reports liveness" test below for why. pg-boss creates that schema itself
- * on a real worker's `boss.start()` (node_modules/pg-boss/src/plans.js), and
- * e2e never starts a real worker (dry-run, `next dev` only), so it does not
- * exist here until a test asks for it — hence `IF NOT EXISTS` on both. Not
- * touched by `resetDb`, which only truncates this app's own tables, so a
- * test that calls `resetDb` between two heartbeats still has to set the
- * second one explicitly rather than relying on the first having been cleared.
- *
- * Records what it had to build, so `afterAll` above can put the database back
- * exactly as it found it rather than guessing.
- */
+/** Use a real registered v12 instance instead of fabricating the removed v10 version row. */
 async function setHeartbeat(at: Date) {
-  // Probed once, on the first call only. A second probe would see the schema,
-  // table and row this function itself created a test earlier and conclude they
-  // were pre-existing — which is precisely backwards, and would leave the fake
-  // row behind for the next run to trip over.
-  if (!pgboss.probed) {
-    pgboss.probed = true;
-    const schema = await db.execute(
-      sql`select 1 from information_schema.schemata where schema_name = 'pgboss'`,
+  if (!heartbeatBoss) {
+    heartbeatBoss = new PgBoss(
+      pgBossOptions(TEST_DATABASE_URL, {
+        schedule: false,
+        supervise: false,
+        max: 2,
+        instanceHeartbeatSeconds: 3600,
+      }),
     );
-    pgboss.createdSchema = schema.rows.length === 0;
-    if (!pgboss.createdSchema) {
-      const table = await db.execute(
-        sql`select 1 from information_schema.tables
-            where table_schema = 'pgboss' and table_name = 'version'`,
-      );
-      pgboss.createdVersionTable = table.rows.length === 0;
-      if (!pgboss.createdVersionTable) {
-        const row = await db.execute(
-          sql`select 1 from pgboss.version where version = 999999`,
-        );
-        pgboss.hadRow = row.rows.length > 0;
-      }
-    }
+    heartbeatBoss.on("error", () => {});
+    await heartbeatBoss.start({ attempts: 1 });
   }
-
-  await db.execute(sql`create schema if not exists pgboss`);
-  await db.execute(sql`
-    create table if not exists pgboss.version (
-      version int primary key,
-      maintained_on timestamptz,
-      cron_on timestamptz,
-      monitored_on timestamptz
-    )
-  `);
-  await db.execute(sql`
-    insert into pgboss.version (version, maintained_on)
-    values (999999, ${at})
-    on conflict (version) do update set maintained_on = excluded.maintained_on
-  `);
+  const registered = (await heartbeatBoss.getInstances()).find(
+    (row) => row.pid === process.pid && row.stoppedOn === null,
+  );
+  if (!registered) throw new Error("heartbeat fixture has no registered instance");
+  await db.execute(
+    sql`update ${sql.identifier(PGBOSS_SCHEMA)}.instance
+        set stopped_on = now()
+        where id <> ${registered.id} and stopped_on is null`,
+  );
+  await db.execute(
+    sql`update ${sql.identifier(PGBOSS_SCHEMA)}.instance
+        set heartbeat_on = ${at}, stopped_on = null
+        where id = ${registered.id}`,
+  );
 }
 
 const summaryFor = (page: import("@playwright/test").Page, job: string) =>
@@ -623,7 +575,7 @@ test("a non-zero failure counter is weighted apart from the successes beside it"
   context,
 }) => {
   await asAdmin(context);
-  await setHeartbeat(ago(2 * MIN));
+  await setHeartbeat(ago(30_000));
   await db.insert(syncRun).values([
     {
       jobType: "wanderer",
@@ -804,9 +756,9 @@ test("no permanently empty error column; the error rides the status cell", async
  * alone cannot say the process stopped — and reading liveness off `sync_run`
  * (whether any JOB has fired lately) couldn't either, since a live worker
  * between two due jobs and a dead one both go quiet for the same reason to
- * that signal. The worker line reads pg-boss's own maintenance heartbeat
- * instead (`setHeartbeat` above), which ticks on a fixed ~120s cadence with
- * no job involved at all.
+ * that signal. The worker line reads pg-boss's registered instance heartbeat
+ * instead (`setHeartbeat` above), which ticks on a fixed 30s cadence with no
+ * job involved at all.
  */
 test("the worker line reports liveness, and a dead worker says so", async ({
   page,
@@ -814,11 +766,18 @@ test("the worker line reports liveness, and a dead worker says so", async ({
 }) => {
   await asAdmin(context);
   await seedRuns();
-  await setHeartbeat(ago(2 * MIN));
+  const heartbeatAt = ago(30_000);
+  await setHeartbeat(heartbeatAt);
   await page.goto("/admin/sync");
 
   const worker = page.locator(".worker");
-  await expect(worker).toHaveText("worker · alive, checked in 2m ago");
+  const workerText = await worker.innerText();
+  const ageMatch = workerText.match(/worker · alive, checked in (\d+)s ago/);
+  expect(ageMatch).not.toBeNull();
+  const renderedAge = Number(ageMatch![1]);
+  const elapsed = Math.floor((Date.now() - heartbeatAt.getTime()) / 1000);
+  expect(renderedAge).toBeGreaterThanOrEqual(30);
+  expect(renderedAge).toBeLessThanOrEqual(elapsed + 2);
   // Healthy is a quiet line, not a notice.
   await expect(page.locator(".notice--bad")).toHaveCount(0);
 
@@ -830,8 +789,8 @@ test("the worker line reports liveness, and a dead worker says so", async ({
   // which is exactly the deployment shape the finding describes.
   await expect(page.locator(".notice--warn")).toContainText(/SYNC_MODE=dry-run/);
 
-  // No heartbeat in four hours — far past HEARTBEAT_STALE_AFTER_MS's 6
-  // minutes (@/core/health), so this is a worker that has actually stopped,
+  // No heartbeat in four hours — far past HEARTBEAT_STALE_AFTER_MS's 90
+  // seconds (@/core/health), so this is a worker that has actually stopped,
   // not one merely between two due jobs.
   await resetDb(db);
   await asAdmin(context);
@@ -843,12 +802,12 @@ test("the worker line reports liveness, and a dead worker says so", async ({
 });
 
 /**
- * `workerHeartbeat` (@/services/health) reads `maintained_on` as pg's own raw
+ * `workerHeartbeat` (@/services/health) reads `heartbeat_on` as pg's own raw
  * text output, not a driver-parsed `Date` — see that function's own comment.
  * Postgres accepts `timestamptz`'s special value `'infinity'`, which is a
  * real, reachable string on that raw-text path and which `new Date(...)`
  * does not understand (`Invalid Date`, not a throw). This is the "error"
- * branch, not "never": pg-boss's own maintenance loop DID write something,
+ * branch, not "never": pg-boss's own instance heartbeat DID write something,
  * so the honest claim is "the check failed to make sense of it", not "no
  * heartbeat has ever been recorded" — the exact regression `workerLine`'s
  * exhaustive switch (page.tsx) exists to make a compile error if a future
@@ -859,9 +818,10 @@ test("an unparseable heartbeat value renders as a failed check, not as no heartb
   context,
 }) => {
   await asAdmin(context);
-  await setHeartbeat(ago(2 * MIN)); // creates/tracks pgboss.version for cleanup
+  await setHeartbeat(ago(30_000));
   await db.execute(sql`
-    update pgboss.version set maintained_on = 'infinity' where version = 999999
+    update ${sql.identifier(PGBOSS_SCHEMA)}.instance set heartbeat_on = 'infinity'
+    where stopped_on is null
   `);
   // `finally`, not a trailing statement: a failing `goto` or assertion would
   // otherwise exit before the restore and leak 'infinity' into every later
@@ -878,7 +838,7 @@ test("an unparseable heartbeat value renders as a failed check, not as no heartb
 });
 
 /**
- * `resetDb` (the per-test `beforeEach`) does not touch `pgboss`, so an
+ * `resetDb` (the per-test `beforeEach`) does not touch `pgboss_v48`, so an
  * unrestored heartbeat leaks into every test that runs after it in this file,
  * not just the next one — and several of them (e.g. "an overdue job...")
  * never call `setHeartbeat` themselves and rely on inheriting a STALE,

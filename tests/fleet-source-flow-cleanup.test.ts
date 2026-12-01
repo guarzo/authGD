@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import PgBoss from "pg-boss";
+import { PgBoss } from "pg-boss";
 
 const captured = vi.hoisted(() => ({
   run: undefined as (() => Promise<void>) | undefined,
@@ -63,7 +63,7 @@ it.each([false, true])(
     });
     let boss: PgBoss | undefined;
     vi.doMock("pg-boss", () => ({
-      default: class extends PgBoss {
+      PgBoss: class extends PgBoss {
         constructor(options: ConstructorParameters<typeof PgBoss>[0]) {
           super(options);
           // eslint-disable-next-line @typescript-eslint/no-this-alias -- Retain this exact instance for the RED-path cleanup backstop.
@@ -113,7 +113,7 @@ it.each([false, true])(
       release();
       await drain();
       try {
-        await boss?.stop({ graceful: true, wait: true });
+        await boss?.stop({ graceful: true, timeout: 30_000 });
       } finally {
         if (!resources.pool.ending) await end();
       }
