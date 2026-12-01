@@ -75,4 +75,35 @@ describe("structure monitor schema", () => {
     const values = res.rows.map((r) => (r as { v: string }).v);
     expect(values.sort()).toEqual(["abandoned", "pending", "seeded", "sent"]);
   });
+
+  it("stores and rejects fuel-alert episode levels at the database boundary", async () => {
+    const sentAt = new Date("2026-11-30T12:00:00.000Z");
+    await ctx.db.execute(sql`
+      insert into structure (
+        structure_id, corporation_id, type_id, system_id, name, state,
+        fuel_expires, observed_at, fuel_alert_sent_level,
+        fuel_alert_pending_level, fuel_alert_sent_at
+      ) values (
+        1000001, 98000001, 35832, 30000142, 'Synthetic', 'online_deprecated',
+        now() + interval '2 days', now(), 'low', 'critical', ${sentAt}
+      )
+    `);
+    const stored = await ctx.db.execute(
+      sql`select fuel_alert_sent_level, fuel_alert_pending_level, fuel_alert_sent_at from structure where structure_id = 1000001`,
+    );
+    expect(stored.rows[0]).toMatchObject({
+      fuel_alert_sent_level: "low",
+      fuel_alert_pending_level: "critical",
+    });
+    expect(new Date(String(stored.rows[0].fuel_alert_sent_at))).toEqual(sentAt);
+
+    await expect(
+      ctx.db.execute(sql`
+        insert into structure (
+          structure_id, corporation_id, type_id, system_id, state,
+          observed_at, fuel_alert_pending_level
+        ) values (1000002, 98000001, 35832, 30000142, 'online_deprecated', now(), 'urgent')
+      `),
+    ).rejects.toThrow();
+  });
 });

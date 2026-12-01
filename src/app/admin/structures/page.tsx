@@ -23,9 +23,11 @@ import { checkNowAction, designateStructureHolderAction } from "./actions";
 import {
   doneNotice,
   forbiddenReads,
+  fuelPresentation,
   monitorRemedy,
   monitorSentence,
   monitorState,
+  rosterIsOld,
   rosterIsStale,
   rowTone,
   showsRoster,
@@ -87,19 +89,21 @@ export default async function StructuresPage({
   // Retained rows preserve identity for notifications, but `missingSince`
   // means ESI no longer returned the structure as part of the current roster.
   const activeRoster = roster.filter((row) => row.missingSince === null);
+  const now = Date.now();
   const input: MonitorInput = {
     grantable,
     holder: holderView,
     readStates,
     rosterCount: activeRoster.length,
     webhookConfigured: resolveStructureWebhookUrl(cfg) !== undefined,
+    now: new Date(now),
   };
   const state = monitorState(input);
   const remedy = monitorRemedy(state);
   const rows = [...activeRoster].sort(compareRosterRows);
-  const fuelStale = rosterIsStale(input);
+  const fuelIsOld = rosterIsOld(input, input.now);
+  const fuelStale = rosterIsStale(input) || fuelIsOld;
   const notice = doneNotice(done, at);
-  const now = Date.now();
 
   // One lookup from structureId to its roster row, for the recent-events list
   // below: `structure` rows are never deleted (a vanished structure gets
@@ -120,6 +124,10 @@ export default async function StructuresPage({
             name: input.holder?.name,
             count: activeRoster.length,
             forbidden: forbiddenReads(input),
+            staleAge:
+              fuelIsOld && input.readStates.roster?.observedAt
+                ? formatAgo(input.readStates.roster.observedAt.toISOString(), now)
+                : undefined,
           })}
         </p>
       </div>
@@ -250,6 +258,7 @@ function StructureRow({
 }) {
   const timerIso = row.stateTimerEnd?.toISOString();
   const fuelIso = row.fuelExpires?.toISOString();
+  const fuel = fuelPresentation(row.state, row.fuelExpires, new Date(now), fuelStale);
   return (
     <tr>
       <td>{row.name ?? row.typeName ?? `#${row.structureId}`}</td>
@@ -270,18 +279,22 @@ function StructureRow({
         )}
       </td>
       <td data-column="fuel">
-        {fuelIso ? (
+        {fuel.state === "neutral" && fuelIso ? (
+          <RelativeTime iso={fuelIso} initial={formatDeadline(fuelIso, now)} countdown />
+        ) : (
+          <Status tone={fuel.tone}>{fuel.label}</Status>
+        )}
+        {(fuel.state === "low" || fuel.state === "critical") && fuelIso && (
           <>
+            {" "}
             <RelativeTime
               iso={fuelIso}
               initial={formatDeadline(fuelIso, now)}
               countdown
             />
-            {fuelStale && <span className="dim"> (stale)</span>}
           </>
-        ) : (
-          "—"
         )}
+        {fuel.stale && <span className="dim"> (stale)</span>}
       </td>
     </tr>
   );

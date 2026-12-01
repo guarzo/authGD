@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import { runStructuresJob } from "@/jobs/structures";
+import { structure } from "@/db/schema";
 import {
   EsiError,
   NOTIFICATIONS_SCOPE,
@@ -83,8 +85,32 @@ async function designate(opts: { currentCorp?: number; scopes?: string[] } = {})
   return account;
 }
 
-function run(esi: StructuresEsi, fetchImpl = okToken) {
-  return runStructuresJob({ db: ctx.db, cfg: testConfig(), esi, fetchImpl });
+function run(esi: StructuresEsi, fetchImpl = okToken, cfg = testConfig()) {
+  return runStructuresJob({ db: ctx.db, cfg, esi, fetchImpl });
+}
+
+function webhookFetch(posts: Array<Record<string, unknown>>, fail = false): typeof fetch {
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.includes("login.eveonline.com")) {
+      return okToken(input, init);
+    }
+    posts.push({ raw: String(init?.body), at: Date.now() });
+    return new Response(null, { status: fail ? 503 : 204 });
+  };
+  return fetchImpl;
+}
+
+function noWebhookConfig() {
+  const cfg = testConfig();
+  return {
+    ...cfg,
+    discord: {
+      ...cfg.discord,
+      opsWebhookUrl: undefined,
+      structureWebhookUrl: undefined,
+    },
+  };
 }
 
 describe("runStructuresJob", () => {
@@ -198,6 +224,232 @@ describe("runStructuresJob", () => {
     );
     expect((await getReadStates(ctx.db, CORP)).roster.readStatus).toBe("failed");
     expect((await getRoster(ctx.db, CORP))[0].missingSince).toBeNull();
+  });
+
+  it("alerts a low-fuel structure once and records the delivered episode", async () => {
+    await designate();
+    const posts: Array<Record<string, unknown>> = [];
+    const fuelExpires = new Date(Date.now() + 6 * 24 * 60 * 60_000);
+    const esi = fakeEsi({ structures: [struct(1, { fuelExpires })] });
+
+    const first = await run(
+      esi,
+      webhookFetch(posts),
+      testConfig({ DISCORD_STRUCTURE_ROLE_ID: "123456789012345678" }),
+    );
+    expect(first.counts).toMatchObject({ queued: 1, alerted: 1, failedPosts: 0 });
+    expect(posts).toHaveLength(1);
+    expect(String(posts[0].raw)).not.toContain('"content"');
+    expect((await getRoster(ctx.db, CORP))[0]).toMatchObject({
+      fuelAlertSentLevel: "low",
+      fuelAlertPendingLevel: null,
+    });
+    expect((await getRoster(ctx.db, CORP))[0].fuelAlertSentAt).toBeInstanceOf(Date);
+
+    const repeated = await run(esi, webhookFetch(posts));
+    expect(repeated.counts).toMatchObject({ queued: 0, alerted: 0 });
+    expect(posts).toHaveLength(1);
+  });
+
+  it("escalates a sent low alert and resets a same-bucket refuel as a new episode", async () => {
+    await designate();
+    const posts: Array<Record<string, unknown>> = [];
+    const fetchImpl = webhookFetch(posts);
+    await run(
+      fakeEsi({
+        structures: [
+          struct(1, { fuelExpires: new Date(Date.now() + 6 * 24 * 60 * 60_000) }),
+        ],
+      }),
+      fetchImpl,
+    );
+    await run(
+      fakeEsi({
+        structures: [struct(1, { fuelExpires: new Date(Date.now() + 36 * 60 * 60_000) })],
+      }),
+      fetchImpl,
+    );
+    expect((await getRoster(ctx.db, CORP))[0].fuelAlertSentLevel).toBe("critical");
+
+    await run(
+      fakeEsi({
+        structures: [struct(1, { fuelExpires: new Date(Date.now() + 46 * 60 * 60_000) })],
+      }),
+      fetchImpl,
+    );
+    expect(posts).toHaveLength(3);
+    expect((await getRoster(ctx.db, CORP))[0].fuelAlertSentLevel).toBe("critical");
+  });
+
+  it("leaves failed posts pending for retry and clears pending on an unknown lifecycle state", async () => {
+    await designate();
+    const low = new Date(Date.now() + 6 * 24 * 60 * 60_000);
+    const critical = new Date(Date.now() + 30 * 60 * 60_000);
+    await run(
+      fakeEsi({ structures: [struct(1, { fuelExpires: low })] }),
+      webhookFetch([]),
+    );
+    const failed = await run(
+      fakeEsi({ structures: [struct(1, { fuelExpires: critical })] }),
+      webhookFetch([], true),
+    );
+    expect(failed.status).toBe("partial");
+    expect((await getRoster(ctx.db, CORP))[0]).toMatchObject({
+      fuelAlertSentLevel: "low",
+      fuelAlertPendingLevel: "critical",
+    });
+
+    const posts: Array<Record<string, unknown>> = [];
+    await run(
+      fakeEsi({ structures: [struct(1, { state: "anchoring", fuelExpires: null })] }),
+      webhookFetch(posts),
+    );
+    expect(posts).toHaveLength(0);
+    expect((await getRoster(ctx.db, CORP))[0]).toMatchObject({
+      fuelAlertSentLevel: "low",
+      fuelAlertPendingLevel: null,
+    });
+  });
+
+  it("does not create or post fuel alerts without a configured webhook", async () => {
+    await designate();
+    const posts: Array<Record<string, unknown>> = [];
+    await run(
+      fakeEsi({
+        structures: [struct(1, { fuelExpires: new Date(Date.now() + 24 * 60 * 60_000) })],
+      }),
+      webhookFetch(posts),
+      noWebhookConfig(),
+    );
+    expect(posts).toHaveLength(0);
+    expect((await getRoster(ctx.db, CORP))[0]).toMatchObject({
+      fuelAlertSentLevel: null,
+      fuelAlertPendingLevel: null,
+      fuelAlertSentAt: null,
+    });
+  });
+
+  it("clears pending alerts when ESI omits the structure", async () => {
+    await designate();
+    const fuelExpires = new Date(Date.now() + 24 * 60 * 60_000);
+    await run(
+      fakeEsi({ structures: [struct(1, { fuelExpires })] }),
+      webhookFetch([], true),
+    );
+    expect((await getRoster(ctx.db, CORP))[0].fuelAlertPendingLevel).toBe("critical");
+    await run(fakeEsi({ structures: [] }), webhookFetch([]));
+    const row = (await getRoster(ctx.db, CORP))[0];
+    expect(row.missingSince).toBeInstanceOf(Date);
+    expect(row.fuelAlertPendingLevel).toBeNull();
+  });
+
+  it("posts at most ten pending fuel alerts in severity and structure-id order", async () => {
+    await designate();
+    const posts: Array<Record<string, unknown>> = [];
+    const at = (hours: number) => new Date(Date.now() + hours * 60 * 60_000);
+    const rows = [
+      struct(30, { state: "shield_vulnerable", fuelExpires: at(120) }),
+      struct(20, { state: "shield_vulnerable", fuelExpires: at(120) }),
+      struct(10, { state: "shield_vulnerable", fuelExpires: at(-1) }),
+      struct(11, { state: "shield_vulnerable", fuelExpires: at(-1) }),
+      ...Array.from({ length: 8 }, (_, index) =>
+        struct(40 + index, {
+          state: "shield_vulnerable",
+          fuelExpires: at(24 * 6),
+        }),
+      ),
+    ];
+
+    const result = await run(fakeEsi({ structures: rows }), webhookFetch(posts));
+    expect(result.counts).toMatchObject({ queued: 12, alerted: 10 });
+    const bodies = posts.map((post) => JSON.stringify(post));
+    for (let index = 1; index < posts.length; index += 1) {
+      expect(
+        Number(posts[index].at) - Number(posts[index - 1].at),
+      ).toBeGreaterThanOrEqual(400);
+    }
+    expect(bodies[0]).toContain("S10");
+    expect(bodies[1]).toContain("S11");
+    expect(bodies[2]).toContain("S20");
+    expect(bodies[3]).toContain("S30");
+    const lowPosted = (await getRoster(ctx.db, CORP))
+      .filter((row) => row.structureId >= 40 && row.fuelAlertSentLevel === "low")
+      .map((row) => row.structureId);
+    expect(lowPosted).toEqual([40, 41, 42, 43, 44, 45]);
+  });
+
+  it("does not post pending rows belonging to a previous corporation", async () => {
+    await designate();
+    await ctx.db.insert(structure).values({
+      structureId: 999,
+      corporationId: CORP + 1,
+      typeId: 35832,
+      systemId: 30004268,
+      name: "Old corp structure",
+      state: "online_deprecated",
+      observedAt: new Date(),
+      fuelAlertPendingLevel: "out",
+    });
+    const posts: Array<Record<string, unknown>> = [];
+    await run(fakeEsi({ structures: [] }), webhookFetch(posts));
+    expect(posts).toHaveLength(0);
+    const [old] = await ctx.db
+      .select()
+      .from(structure)
+      .where(eq(structure.structureId, 999));
+    expect(old.fuelAlertPendingLevel).toBe("out");
+  });
+
+  it("acknowledges an already-posted alert while a holder changes after the roster commit", async () => {
+    const account = await designate();
+    const deadline = new Date(Date.now() + 24 * 60 * 60_000);
+    let posts = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("login.eveonline.com")) return okToken(input, init);
+      posts += 1;
+      await designateStructureHolder(ctx.db, HOLDER, CORP + 1, account.id);
+      return new Response(null, { status: 204 });
+    };
+
+    const result = await run(
+      fakeEsi({ structures: [struct(1, { fuelExpires: deadline })] }),
+      fetchImpl,
+    );
+    expect(posts).toBe(1);
+    expect(result.counts?.alerted).toBe(1);
+    const [row] = await ctx.db
+      .select()
+      .from(structure)
+      .where(eq(structure.structureId, 1));
+    expect(row.fuelAlertSentLevel).toBe("critical");
+    expect(row.fuelAlertPendingLevel).toBeNull();
+  });
+
+  it("does not acknowledge an older same-level episode after refuel", async () => {
+    await designate();
+    const firstDeadline = new Date(Date.now() + 24 * 60 * 60_000);
+    const secondDeadline = new Date(Date.now() + 36 * 60 * 60_000);
+    const esi = fakeEsi({ structures: [struct(1, { fuelExpires: firstDeadline })] });
+    const raced: typeof fetch = async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("login.eveonline.com")) return okToken(input, init);
+      await ctx.db
+        .update(structure)
+        .set({ fuelExpires: secondDeadline, fuelAlertPendingLevel: "critical" })
+        .where(eq(structure.structureId, 1));
+      return new Response(null, { status: 204 });
+    };
+
+    const result = await run(esi, raced);
+    expect(result.counts?.alerted).toBe(0);
+    const [row] = await ctx.db
+      .select()
+      .from(structure)
+      .where(eq(structure.structureId, 1));
+    expect(row.fuelExpires).toEqual(secondDeadline);
+    expect(row.fuelAlertPendingLevel).toBe("critical");
+    expect(row.fuelAlertSentLevel).toBeNull();
   });
 
   it("keeps a good type name when the name lookup fails", async () => {

@@ -35,6 +35,9 @@ export const JOB_CRON = {
   "structure-events": "3,13,23,33,43,53 * * * *",
 } as const satisfies Record<string, string>;
 
+/** One missed hourly roster run plus normal queue delay is tolerated; two are stale. */
+export const STRUCTURE_ROSTER_STALE_MS = 150 * 60 * 1000;
+
 /**
  * The scheduled/admin-rerunnable job types. Source polling is worker-owned and
  * intentionally not part of this cron vocabulary. `as const` above makes this a

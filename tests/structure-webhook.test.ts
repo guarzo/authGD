@@ -105,6 +105,23 @@ describe("postStructureWebhook", () => {
     expect(body.allowed_mentions.roles).toEqual(["123456789012345678"]);
   });
 
+  it("can suppress the structure-role ping for non-combat housekeeping alerts", async () => {
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 204 }));
+    await postStructureWebhook(
+      cfgWith({ structure: "https://s.example", roleId: "123456789012345678" }),
+      SAMPLE_EMBED,
+      fetchImpl,
+      { mentionRole: false },
+    );
+    const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(init.body as string) as {
+      content?: string;
+      allowed_mentions: { parse: string[]; users: string[]; roles: string[] };
+    };
+    expect(body.content).toBeUndefined();
+    expect(body.allowed_mentions).toEqual({ parse: [], users: [], roles: [] });
+  });
+
   it("omits content and allows no mentions when no role is configured", async () => {
     const fetchImpl = vi.fn(async () => new Response(null, { status: 204 }));
     await postStructureWebhook(
