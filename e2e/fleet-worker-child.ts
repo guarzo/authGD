@@ -89,17 +89,21 @@ async function main() {
   });
   await boss.start();
   if (closing) return;
-  const options = {
-    name: QUEUES.fleetSource,
-    policy: "short" as const,
+  await boss.createQueue(QUEUES.fleetSource, {
+    policy: "short",
     retryLimit: 0,
     retryDelay: 0,
     retryBackoff: false,
     expireInSeconds: 30,
     retentionSeconds: 60,
-  };
-  await boss.createQueue(QUEUES.fleetSource, options);
-  await boss.updateQueue(QUEUES.fleetSource, options);
+  });
+  await boss.updateQueue(QUEUES.fleetSource, {
+    retryLimit: 0,
+    retryDelay: 0,
+    retryBackoff: false,
+    expireInSeconds: 30,
+    retentionSeconds: 60,
+  });
   if ((await boss.getQueue(QUEUES.fleetSource))?.deadLetter)
     throw new Error("unexpected dead letter");
   if (closing) return;
