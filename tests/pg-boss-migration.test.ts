@@ -290,6 +290,18 @@ describe("pg-boss 10 to 12 cutover", () => {
     ).toBe(true);
   }, 60_000);
 
+  it("recovers a legacy rollback receipt through the retained cutover command", async () => {
+    await seedV10();
+    await ctx.db.insert(pgBossMigration).values({ phase: "rollback_committed" });
+
+    await expect(
+      runPgBossCutover({
+        databaseUrl: TEST_URL,
+        confirmWorkerZero: "worker=0",
+      }),
+    ).resolves.toMatchObject({ phase: "cutover_ready" });
+  }, 30_000);
+
   it.each([
     "after-target",
     "during-copy",

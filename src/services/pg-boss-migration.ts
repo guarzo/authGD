@@ -437,11 +437,11 @@ export async function runPgBossCutover(
         noOp: true,
       };
     }
-    if (ledger?.phase === "rollback_committed") {
-      throw new Error("cutover cannot resume from a retired rollback receipt");
-    }
 
-    const freshCutover = !ledger || ledger.source_fingerprint !== snapshot.fingerprint;
+    const freshCutover =
+      !ledger ||
+      ledger.phase === "rollback_committed" ||
+      ledger.source_fingerprint !== snapshot.fingerprint;
     if (freshCutover) {
       // Only a cutover-ready receipt is immutable. Before readiness the target
       // is disposable: if v10 wrote after the original stop check, rebuild from
