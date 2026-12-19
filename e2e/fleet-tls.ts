@@ -181,6 +181,10 @@ export async function startFleetTls(input: {
     // A request admitted before close can resume AFTER close. Never create a
     // backend socket then, nor after a disconnected client abandoned its wait.
     if (closed || signal.aborted || req.socket.destroyed || res.destroyed) return;
+    // Chromium and Playwright can race Node's idle keep-alive close. This relay
+    // is a test-only boundary, so refuse socket reuse instead of surfacing a
+    // reset when a client tries a connection as the server retires it.
+    res.shouldKeepAlive = false;
     if (mode === "normal") cached.clear();
     if (mode === "disconnect") {
       req.socket.destroy();
@@ -190,7 +194,7 @@ export async function startFleetTls(input: {
     const session = String(req.headers["x-fleet-session"] ?? "");
     const previous = cached.get(session);
     if (snapshot && mode === "replay" && previous) {
-      res.writeHead(200, previous.headers);
+      res.writeHead(200, { ...previous.headers, connection: "close" });
       res.end(previous.body);
       return;
     }
@@ -206,7 +210,10 @@ export async function startFleetTls(input: {
         },
         (response) => {
           // Node's header representation retains Set-Cookie as an array.
-          res.writeHead(response.statusCode ?? 502, response.headers);
+          res.writeHead(response.statusCode ?? 502, {
+            ...response.headers,
+            connection: "close",
+          });
           if (snapshot && mode === "capture" && response.statusCode === 200) {
             const chunks: Buffer[] = [];
             let size = 0;

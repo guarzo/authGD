@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { createServer, type Server } from "node:http";
 import { createSocket } from "node:dgram";
-import { request } from "node:https";
+import { Agent, request } from "node:https";
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { createFleetTrust, startFleetTls } from "../e2e/fleet-tls";
 import { startFleetFixtures } from "../e2e/fleet-fixtures";
@@ -232,6 +232,40 @@ describe("joint fleet fixture boundary", () => {
     });
     expect(existsSync(removedRoot)).toBe(false);
     await expect(send("localhost")).rejects.toMatchObject({ code: "ECONNREFUSED" });
+  });
+  it("closes frontend connections instead of exposing reusable idle TLS sockets", async () => {
+    await withFleetResources(async (own) => {
+      const trust = own(createFleetTrust(), (trust) => trust.close());
+      const upstream = own(
+        createServer((_req, res) => res.end("fixture")),
+        closeServer,
+      );
+      own(
+        await startFleetTls({
+          appUrl: "https://localhost:3988",
+          upstreamUrl: await listen(upstream),
+          cert: trust.cert,
+          key: trust.key,
+        }),
+        (front) => front.close(),
+      );
+      const agent = own(new Agent({ keepAlive: true }), (agent) => agent.destroy());
+      const get = () =>
+        new Promise<string | undefined>((resolve, reject) => {
+          const req = request(
+            "https://localhost:3988/fixture",
+            { agent, ca: readFileSync(trust.ca) },
+            (res) => {
+              res.resume();
+              res.once("end", () => resolve(res.headers.connection));
+            },
+          );
+          req.once("error", reject);
+          req.end();
+        });
+      expect(await get()).toBe("close");
+      expect(await get()).toBe("close");
+    });
   });
   it.each(["trusted", "untrusted", "wrong-host", "egress"])(
     "bootstraps Python default verifying transport: %s",
