@@ -49,18 +49,17 @@ the worker is stopped: the new worker reads the Drizzle cutover ledger before it
 constructs pg-boss. A missing or pending receipt makes that worker exit 0 without
 creating `pgboss_v48`, registering schedules or dispatching outbox rows.
 
-Do not run this command during an ordinary deploy. A database snapshot is still a
-last-resort recovery point, not the normal rollback path.
+Do not run this command during an ordinary deploy. A database snapshot remains
+the last-resort recovery point.
 
 ### Forward cutover
 
 1. Confirm the rehearsal receipt for the exact candidate image. Run the migration
    rehearsal from this PR and retain its test output: copied and send-it hashes/counts
-   reconcile, all copied active rows were supervised, rollback skipped completed
-   work, and typecheck/lint/format/build/tests are green for that image. Also record
-   the currently running release/image identifier from `fly releases -a authgd`
-   and `fly machines list -a authgd`; rollback requires that exact pre-cutover
-   image.
+   reconcile, all copied active rows were supervised, and
+   typecheck/lint/format/build/tests are green for that image. Also record the
+   currently running release/image identifier from `fly releases -a authgd` and
+   `fly machines list -a authgd`.
 2. Scale the single worker to zero and wait until its machine has stopped. The web
    process stays available; it can continue app writes and add outbox rows, but it
    does not call pg-boss. Confirm on `fly machines list -a authgd` that no worker
@@ -69,11 +68,9 @@ last-resort recovery point, not the normal rollback path.
 3. Merge the implementation PR. `main` auto-deploys; no separate `fly deploy` is
    part of this runbook. The release command creates the cutover-ledger tables. On
    a first cutover with no ledger, confirm the fixed
-   `pg-boss cutover pending; worker remains stopped` exit. After a previous
-   `rollback_committed`, a v12 worker instead fails loudly and uses the normal
-   boot-failure alert/restart path; keep the process group at zero until step 4
-   completes. If scale-to-zero removed every worker machine, neither line will
-   appear. A clean pending-gate exit is not a restart request.
+   `pg-boss cutover pending; worker remains stopped` exit. If scale-to-zero
+   removed every worker machine, no line will appear. A clean pending-gate exit is
+   not a restart request.
 4. From an authenticated Fly SSH session on a newly deployed web machine, run:
 
    ```bash
@@ -132,48 +129,60 @@ last-resort recovery point, not the normal rollback path.
    of the eight-day soak.
 8. Retain `pgboss` for at least eight full days after cutover. That covers the
    existing 30-minute retry/backoff window and every currently defined cron
-   cadence, including the weekly membership recheck. Deleting either schema is a
-   separate, future change. The command never deletes `pgboss`; before
+   cadence, including the weekly membership recheck. After that soak, use the
+   guarded post-soak drop below. The cutover command never deletes `pgboss`; before
    `cutover_ready` it may drop and recreate the disposable `pgboss_v48` target when
    repairing an interrupted copy.
 
-### Receipt-driven rollback
+### Drop the retired pg-boss 10 schema
 
-For every rollback after `cutover_ready`, stop v12 first and keep every worker at
-zero, then run the receipt-driven reverse-copy command from the deployed candidate
-image. This is required even if no v12 handler visibly completed: skipping it
-leaves a valid readiness receipt and a replayable target copy. Never point v10 at
-`pgboss_v48`.
+After the eight-day soak, the old `pgboss` schema may be dropped from an authenticated
+Fly SSH session on a deployed web machine. Stop the worker first so no pg-boss
+connection remains, and keep web available:
 
 ```bash
-npm run pgboss:rollback -- worker=0
+fly scale count worker=0 -a authgd
 ```
 
-Run this on an authenticated web machine over the same Fly SSH path as the forward
-command. The reverse transaction deletes the old live rows represented by the forward
-receipt and replaces them with every live v12 `created`, `retry` or `active` row,
-including jobs created after cutover. A v12 job already `completed`, `cancelled`
-or terminal `failed` is deliberately absent from the reverse live set, so v10
-does not replay it. Active rows are restored as expired attempts so v10 applies
-its normal at-least-once retry/DLQ behavior before handlers run. The command prints
-counts and a hash, never payloads or raw IDs. Scheduled work remains at-least-once:
-if an old send-it row was active at a crash, forwarding it can intentionally repeat
-that tick; app handlers and their singleton keys must absorb that duplicate.
+Wait for the worker machine to stop. Run the dry run first; it performs every guard
+and commits without dropping anything:
 
-Continue only on `rollback_committed`, verified with the receipt query above. A
-failure before `cutover_ready` is recoverable by rerunning the forward command;
-there is no target worker to roll back yet. Keep `main` from auto-deploying the v12
-image again: revert the implementation merge commit on `main` and let the normal
-auto-deploy restore the exact pre-cutover code before restarting; record the old
-release/image from step 1 as confirmation, not as a substitute for the revert.
-Do not rely on an image-only Fly rollback because a later merge would redeploy v12
-while this ledger remained rolled back. Explicitly run
-`fly scale count worker=1 -a authgd` (unless another approved operator procedure
-recreated that worker), then verify that the old entrypoint starts on schema 24.
-Verify the remaining receipt jobs drain, completed v12 IDs are absent rather than
-replayed, and no `pgboss_v48` connection/query appears in Fly/Postgres logs. A
-code rollback that merely swaps the image is always forbidden; the reverse-copy
-step must complete first.
+```bash
+npm run pgboss:drop -- --dry-run
+```
+
+The command refuses unless the ledger is `cutover_ready` at source version 24 and
+target version 48, no connection in the current database has
+`application_name = 'pgboss'`, and the old `job` table has no `created` or `retry`
+rows. An `active` row is allowed only when `pg_boss_migration_job` maps that source
+ID as `supervised` with a non-null `resolved_at`.
+
+Read the JSON as counts, never as job contents. A healthy dry run has zero
+`pgbossConnections`, `createdJobs`, `retryJobs` and `unsafeActiveJobs`.
+`supervisedActiveJobs` is the count of retained, already-accounted-for source
+active rows; at the completed production cutover it is 1. `droppedSchemas` must
+be 0. Any refusal names a failed count or receipt mismatch and does not drop the
+schema. Do not weaken a refusal to make the counts pass.
+
+Run the one-way drop only after the dry-run result is understood:
+
+```bash
+npm run pgboss:drop -- --drop
+```
+
+The checks and `DROP SCHEMA pgboss CASCADE` run in one transaction. The successful
+counts match the dry run, except `droppedSchemas` is 1. The command does not touch
+`pgboss_v48` or public application tables, and its output contains counts only.
+
+Restart exactly one worker and verify the retained v12 schema:
+
+```bash
+fly scale count worker=1 -a authgd
+```
+
+Confirm the worker prints `authGD worker started`, then inspect the normal heartbeat
+and queue-depth queries above. The deploy remains on pg-boss 12; this command is not
+a rollback or a pg-boss version switch.
 
 ## Monitoring
 

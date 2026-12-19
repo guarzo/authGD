@@ -5,7 +5,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { outbox, pgBossMigration, pgBossMigrationJob } from "@/db/schema";
 import { runPurgeJob } from "@/jobs/purge";
 import { PGBOSS_OLD_SCHEMA, PGBOSS_SCHEMA, pgBossOptions } from "@/lib/pg-boss";
-import { runPgBossCutover, runPgBossRollback } from "@/services/pg-boss-migration";
+import { runPgBossCutover } from "@/services/pg-boss-migration";
 import { QUEUES, queueDefinitions, scheduleJobs } from "@/worker/queues";
 import { setupTestDb, truncateAll, TEST_URL } from "./helpers/db";
 
@@ -244,7 +244,6 @@ describe("pg-boss 10 to 12 cutover", () => {
     );
     target.on("error", () => {});
     await target.start();
-    let newId = "";
     try {
       await scheduleJobs(target);
       expect(await target.getSchedules()).toHaveLength(11);
@@ -271,61 +270,24 @@ describe("pg-boss 10 to 12 cutover", () => {
       const copied = completed.find((job) => job.id === seeded.createdId);
       expect(copied).toBeDefined();
       await target.complete(QUEUES.contacts, copied!.id);
-      newId = (await target.send(
+      await target.send(
         QUEUES.purge,
         { jobType: "new-v12" },
         { singletonKey: "new-v12" },
-      ))!;
+      );
     } finally {
       await target.stop({ graceful: true, timeout: 30_000 });
     }
 
-    const rollbackStarted = performance.now();
-    const rollback = await runPgBossRollback({
-      databaseUrl: TEST_URL,
-      confirmWorkerZero: "worker=0",
-    });
-    const rollbackMs = Math.round(performance.now() - rollbackStarted);
     console.info(
-      `[pg-boss migration rehearsal] sourceLive=${sourceBefore.length} cutoverMs=${cutoverMs} copyMs=${first.timingsMs?.copy} sendItMs=${first.timingsMs?.sendIt} supervisionMs=${first.timingsMs?.supervision} rollbackMs=${rollbackMs}`,
+      `[pg-boss migration rehearsal] sourceLive=${sourceBefore.length} cutoverMs=${cutoverMs} copyMs=${first.timingsMs?.copy} sendItMs=${first.timingsMs?.sendIt} supervisionMs=${first.timingsMs?.supervision}`,
     );
-    expect(rollback.phase).toBe("rollback_committed");
-    await expect(
-      runPgBossRollback({ databaseUrl: TEST_URL, confirmWorkerZero: "worker=0" }),
-    ).resolves.toMatchObject({
-      phase: "rollback_committed",
-      noOp: true,
-    });
     const labelled = await ctx.db.select().from(pgBossMigrationJob);
-    expect(
-      labelled.find((row) => row.sourceId === seeded.createdId)?.classification,
-    ).toBe("rollback_skipped");
     expect(
       labelled.some(
         (row) => row.sourceState === "active" && row.classification === "supervised",
       ),
     ).toBe(true);
-    const restored = await liveIds(PGBOSS_OLD_SCHEMA);
-    expect(restored).not.toContain(seeded.createdId);
-    expect(restored).toContain(seeded.retryId);
-    expect(restored).toContain(newId);
-    expect(restored).not.toContain(seeded.sendItId);
-
-    const old = new PgBoss10({ connectionString: TEST_URL });
-    old.on("error", () => {});
-    await old.start();
-    try {
-      await expect(old.getQueue(QUEUES.membership)).resolves.toBeTruthy();
-    } finally {
-      await old.stop({ graceful: true, wait: true });
-    }
-
-    const recutover = await runPgBossCutover({
-      databaseUrl: TEST_URL,
-      confirmWorkerZero: "worker=0",
-    });
-    expect(recutover).toMatchObject({ phase: "cutover_ready" });
-    expect(recutover.noOp).not.toBe(true);
   }, 60_000);
 
   it.each([

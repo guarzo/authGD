@@ -20,7 +20,7 @@
     "db:migrate": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local src/db/migrate.ts",
     "db:seed": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/seed-dev.ts",
     "pgboss:cutover": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/pg-boss-cutover.ts",
-    "pgboss:rollback": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/pg-boss-rollback.ts",
+    "pgboss:drop": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/pg-boss-drop.ts",
     "smoke:wanderer": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/wanderer-smoke.ts",
     "typecheck": "tsc --noEmit",
     "test:e2e": "playwright test",

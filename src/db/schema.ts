@@ -1314,7 +1314,7 @@ export const pgBossMigration = pgTable(
   ],
 );
 
-/** Exact identities are internal rollback accounting; published receipts hash them. */
+/** Exact source identities are cutover accounting; published receipts hash them. */
 export const pgBossMigrationJob = pgTable(
   "pg_boss_migration_job",
   {
