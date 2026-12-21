@@ -33,6 +33,7 @@ export async function disposeFleetResources(disposers: Array<() => Promise<void>
 }
 
 type RequestMethod = "delete" | "fetch" | "get" | "head" | "patch" | "post" | "put";
+type HttpMethod = "DELETE" | "GET" | "HEAD" | "PATCH" | "POST" | "PUT";
 const requestMethods = new Set<RequestMethod>([
   "delete",
   "fetch",
@@ -42,6 +43,14 @@ const requestMethods = new Set<RequestMethod>([
   "post",
   "put",
 ]);
+
+function requestHttpMethod(
+  method: RequestMethod,
+  options: Record<string, unknown>,
+): HttpMethod {
+  if (method !== "fetch") return method.toUpperCase() as HttpMethod;
+  return String(options.method ?? "GET").toUpperCase() as HttpMethod;
+}
 
 function invokeRequest(
   request: APIRequestContext,
@@ -64,6 +73,43 @@ function invokeRequest(
     case "put":
       return request.put(...(args as Parameters<APIRequestContext["put"]>));
   }
+}
+
+async function syncResponseCookies(
+  context: BrowserContext,
+  response: APIResponse,
+  request: APIRequestContext,
+) {
+  const setCookies = response
+    .headersArray()
+    .filter(({ name }) => name.toLowerCase() === "set-cookie")
+    .map(({ value }) => value);
+  for (const header of setCookies) {
+    const [pair, ...attributes] = header.split(";");
+    const separator = pair.indexOf("=");
+    if (separator < 1) continue;
+    const name = pair.slice(0, separator).trim();
+    const values = new Map(
+      attributes.map((attribute) => {
+        const index = attribute.indexOf("=");
+        const key = attribute.slice(0, index < 0 ? undefined : index).trim();
+        const value = index < 0 ? "" : attribute.slice(index + 1).trim();
+        return [key.toLowerCase(), value];
+      }),
+    );
+    const expired =
+      values.get("max-age") === "0" ||
+      (values.has("expires") && Date.parse(values.get("expires")!) <= Date.now());
+    if (expired) {
+      await context.clearCookies({
+        name,
+        ...(values.has("domain") ? { domain: values.get("domain")! } : {}),
+        ...(values.has("path") ? { path: values.get("path")! } : {}),
+      });
+    }
+  }
+  const state = await request.storageState({ indexedDB: false });
+  await context.addCookies(state.cookies);
 }
 
 /** Install before creating pages. The context must also use the fixture proxy. */
@@ -119,35 +165,66 @@ export async function installFleetBrowserBoundary(
             });
             requestContexts.add(isolated);
             try {
-              let method = initialMethod;
-              let currentUrl: URL = url;
               const options = { ...((initialArgs[1] ?? {}) as Record<string, unknown>) };
-              for (let redirects = 0; redirects <= 20; redirects++) {
+              const maxRedirects =
+                typeof options.maxRedirects === "number" ? options.maxRedirects : 20;
+              const failOnStatusCode = options.failOnStatusCode === true;
+              delete options.maxRedirects;
+              delete options.failOnStatusCode;
+              let method = initialMethod;
+              let httpMethod = requestHttpMethod(initialMethod, options);
+              let currentUrl: URL = url;
+              for (let redirects = 0; redirects <= maxRedirects; redirects++) {
                 const response = await invokeRequest(isolated, method, [
                   currentUrl.href,
                   {
                     ...options,
+                    ...(method === "fetch" ? { method: httpMethod } : {}),
                     maxRedirects: 0,
+                    failOnStatusCode: false,
                   },
                 ]);
-                await context.addCookies((await isolated.storageState()).cookies);
+                await syncResponseCookies(context, response, isolated);
                 const location = response.headers().location;
-                if (!location || response.status() < 300 || response.status() >= 400)
+                const isRedirect =
+                  !!location && response.status() >= 300 && response.status() < 400;
+                if (!isRedirect || redirects === maxRedirects) {
+                  if (failOnStatusCode && !response.ok())
+                    throw new Error(
+                      `[fleet-e2e] ${httpMethod} ${currentUrl.href}: unexpected HTTP ${response.status()}`,
+                    );
                   return response;
-                const targetUrl: URL = new URL(location, currentUrl);
+                }
+                const targetUrl = new URL(location, currentUrl);
                 if (targetUrl.origin !== appUrl) {
                   await client.violation("browser-redirect", targetUrl.href);
                   throw new Error("[fleet-e2e] refused off-origin API redirect");
                 }
+                delete options.params;
                 if (
                   response.status() === 303 ||
                   ((response.status() === 301 || response.status() === 302) &&
-                    method === "post")
+                    httpMethod === "POST")
                 ) {
-                  method = "get";
+                  if (httpMethod !== "HEAD") {
+                    httpMethod = "GET";
+                    method = "get";
+                  }
                   delete options.data;
                   delete options.form;
                   delete options.multipart;
+                  if (options.headers && typeof options.headers === "object") {
+                    options.headers = Object.fromEntries(
+                      Object.entries(options.headers).filter(
+                        ([name]) =>
+                          !["content-length", "content-type"].includes(
+                            name.toLowerCase(),
+                          ),
+                      ),
+                    );
+                  }
+                } else if (method !== "fetch") {
+                  method = "fetch";
                 }
                 currentUrl = targetUrl;
               }
@@ -290,11 +367,19 @@ export async function installFleetBrowserBoundary(
   // queued requests while earlier route.fetch responses are still being fulfilled.
   return async () => {
     draining = true;
-    await Promise.all(active);
-    for (const request of requestContexts) await request.dispose();
+    const settled = await Promise.allSettled(active);
+    const cleanup = await Promise.allSettled(
+      [...requestContexts].map(async (request) => request.dispose()),
+    );
     requestContexts.clear();
-    if (failures.length)
-      throw new AggregateError(failures, "[fleet-e2e] browser boundary failed");
+    const cleanupFailures = [...settled, ...cleanup]
+      .filter((result): result is PromiseRejectedResult => result.status === "rejected")
+      .map(({ reason }) => reason as unknown);
+    if (failures.length || cleanupFailures.length)
+      throw new AggregateError(
+        [...failures, ...cleanupFailures],
+        "[fleet-e2e] browser boundary failed",
+      );
   };
 }
 
