@@ -238,11 +238,6 @@ export async function startFleetTls(input: {
           agent: false,
         },
         (response) => {
-          logFleetDiagnostic(
-            "tls.backend.response",
-            { requestId, status: response.statusCode },
-            false,
-          );
           response.on("aborted", () =>
             logFleetDiagnostic("tls.backend.response-aborted", { requestId }),
           );
@@ -251,13 +246,6 @@ export async function startFleetTls(input: {
               requestId,
               error: fleetDiagnostic(error),
             }),
-          );
-          response.on("end", () =>
-            logFleetDiagnostic(
-              "tls.backend.response-end",
-              { requestId, complete: response.complete },
-              false,
-            ),
           );
           // Node's header representation retains Set-Cookie as an array.
           res.writeHead(response.statusCode ?? 502, response.headers);
@@ -293,20 +281,10 @@ export async function startFleetTls(input: {
       if (!res.headersSent) res.writeHead(502);
       res.end();
     });
-    peer.on("close", () =>
-      logFleetDiagnostic(
-        "tls.backend.close",
-        { requestId, destroyed: peer.destroyed },
-        false,
-      ),
-    );
     req.on("aborted", () => {
       logFleetDiagnostic("tls.client.request-aborted", { requestId });
       peer.destroy();
     });
-    res.on("finish", () =>
-      logFleetDiagnostic("tls.client.response-finish", { requestId }, false),
-    );
     res.on("close", () => {
       if (!res.writableFinished)
         logFleetDiagnostic("tls.client.response-close", {
@@ -355,14 +333,10 @@ export async function startFleetTls(input: {
     const id = ++socketSerial;
     socketIds.set(socket, id);
     sockets.add(socket);
-    logFleetDiagnostic("tls.socket.open", { id }, false);
     socket.on("error", (error) =>
       logFleetDiagnostic("tls.socket.error", { id, error: fleetDiagnostic(error) }),
     );
-    socket.on("close", (hadError) => {
-      sockets.delete(socket);
-      logFleetDiagnostic("tls.socket.close", { id, hadError }, hadError);
-    });
+    socket.on("close", () => sockets.delete(socket));
   };
   server.on("connection", track);
   server.on("tlsClientError", (error) =>

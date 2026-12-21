@@ -569,28 +569,18 @@ export async function startFleetFixtures(input: { appUrl: string; worktree: stri
     const id = ++fixtureSocket;
     fixtureSocketIds.set(socket, id);
     sockets.add(socket);
-    logFleetDiagnostic("fixture.socket.open", { id }, false);
     socket.on("error", (error) =>
       logFleetDiagnostic("fixture.socket.error", { id, error: fleetDiagnostic(error) }),
     );
-    socket.on("close", (hadError) => {
-      sockets.delete(socket);
-      logFleetDiagnostic("fixture.socket.close", { id, hadError }, hadError);
-    });
+    socket.on("close", () => sockets.delete(socket));
   });
   server.on("connect", (req, socket, head) => {
     const id = fixtureSocketIds.get(socket);
-    logFleetDiagnostic(
-      "fixture.connect.start",
-      { id, owned: req.url === app.host },
-      false,
-    );
     // Playwright's APIRequestContext tunnels even plain HTTP through CONNECT.
     // Only the exact owned app socket is allowed; this is NOT a TLS passthrough
     // to EVE or a general-purpose proxy.
     if (req.url === app.host) {
       const upstream = connect({ host: "127.0.0.1", port: Number(app.port) }, () => {
-        logFleetDiagnostic("fixture.connect.backend-open", { id }, false);
         socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         if (head.length) upstream.write(head);
         socket.pipe(upstream).pipe(socket);
@@ -602,9 +592,6 @@ export async function startFleetFixtures(input: { appUrl: string; worktree: stri
         });
         socket.destroy();
       });
-      upstream.on("close", (hadError) =>
-        logFleetDiagnostic("fixture.connect.backend-close", { id, hadError }, hadError),
-      );
       socket.on("error", (error) => {
         logFleetDiagnostic("fixture.connect.client-error", {
           id,
@@ -612,10 +599,7 @@ export async function startFleetFixtures(input: { appUrl: string; worktree: stri
         });
         upstream.destroy();
       });
-      socket.on("close", (hadError: boolean) => {
-        logFleetDiagnostic("fixture.connect.client-close", { id, hadError }, hadError);
-        upstream.destroy();
-      });
+      socket.on("close", () => upstream.destroy());
       return;
     }
     violation("browser-proxy", `https://${req.url ?? "unknown"}`);

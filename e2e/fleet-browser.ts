@@ -198,7 +198,10 @@ export const test = base.extend<{ fleet: FleetClient }>({
     await use({
       ...contextOptions,
       serviceWorkers: "block",
-      proxy: { server: client.connection.url, bypass: "<-loopback>" },
+      proxy: {
+        server: client.connection.url,
+        bypass: "localhost,127.0.0.1",
+      },
     });
   },
   fleet: [

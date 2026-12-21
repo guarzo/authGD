@@ -51,11 +51,11 @@ export function logFleetDiagnostic(
     ...details,
   };
   if (!includeResources) {
-    console.error(JSON.stringify(base));
+    console.log(JSON.stringify(base));
     return;
   }
   const memory = process.memoryUsage();
-  console.error(
+  console.log(
     JSON.stringify({
       ...base,
       ppid: process.ppid,
