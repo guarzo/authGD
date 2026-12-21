@@ -74,6 +74,9 @@ export async function installFleetBrowserBoundary(
   const appUrl = client.connection.appUrl;
   const originalRequest = context.request as APIRequestContext | undefined;
   const requestContexts = new Set<APIRequestContext>();
+  const active = new Set<Promise<unknown>>();
+  const failures: unknown[] = [];
+  let draining = false;
   const requestBoundary =
     originalRequest &&
     new Proxy(originalRequest, {
@@ -88,43 +91,84 @@ export async function installFleetBrowserBoundary(
                 Reflect.apply(value, target, args) as unknown
             : value;
         }
-        const method = property as RequestMethod;
-        return async (...args: unknown[]): Promise<APIResponse> => {
-          const raw = args[0];
-          const url =
-            typeof raw === "string" || raw instanceof URL
-              ? new URL(String(raw), appUrl)
-              : undefined;
-          if (!url) return invokeRequest(target, method, args);
-          const isolated = await playwrightRequest.newContext({
-            storageState: await context.storageState(),
-            ...(url.origin === appUrl
-              ? {}
-              : {
-                  proxy: {
-                    server: client.connection.url,
-                    bypass: "<-loopback>",
+        const initialMethod = property as RequestMethod;
+        return async (...initialArgs: unknown[]): Promise<APIResponse> => {
+          if (draining) throw new Error("[fleet-e2e] request boundary is draining");
+          const work = (async () => {
+            const raw = initialArgs[0];
+            const url =
+              typeof raw === "string" || raw instanceof URL
+                ? new URL(String(raw), appUrl)
+                : undefined;
+            if (!url) return invokeRequest(target, initialMethod, initialArgs);
+            const owned = url.origin === appUrl;
+            if (!owned && ["localhost", "127.0.0.1", "::1"].includes(url.hostname)) {
+              await client.violation("browser-proxy", url.href);
+              throw new Error("[fleet-e2e] refused unowned loopback request");
+            }
+            const isolated = await playwrightRequest.newContext({
+              storageState: await context.storageState(),
+              ...(owned
+                ? {}
+                : {
+                    proxy: {
+                      server: client.connection.url,
+                      bypass: "<-loopback>",
+                    },
+                  }),
+            });
+            requestContexts.add(isolated);
+            try {
+              let method = initialMethod;
+              let currentUrl: URL = url;
+              const options = { ...((initialArgs[1] ?? {}) as Record<string, unknown>) };
+              for (let redirects = 0; redirects <= 20; redirects++) {
+                const response = await invokeRequest(isolated, method, [
+                  currentUrl.href,
+                  {
+                    ...options,
+                    maxRedirects: 0,
                   },
-                }),
-          });
-          requestContexts.add(isolated);
+                ]);
+                await context.addCookies((await isolated.storageState()).cookies);
+                const location = response.headers().location;
+                if (!location || response.status() < 300 || response.status() >= 400)
+                  return response;
+                const targetUrl: URL = new URL(location, currentUrl);
+                if (targetUrl.origin !== appUrl) {
+                  await client.violation("browser-redirect", targetUrl.href);
+                  throw new Error("[fleet-e2e] refused off-origin API redirect");
+                }
+                if (
+                  response.status() === 303 ||
+                  ((response.status() === 301 || response.status() === 302) &&
+                    method === "post")
+                ) {
+                  method = "get";
+                  delete options.data;
+                  delete options.form;
+                  delete options.multipart;
+                }
+                currentUrl = targetUrl;
+              }
+              throw new Error("[fleet-e2e] API redirect limit exceeded");
+            } catch (error) {
+              await isolated.dispose();
+              requestContexts.delete(isolated);
+              throw error;
+            }
+          })();
+          active.add(work);
           try {
-            const response = await invokeRequest(isolated, method, args);
-            await context.addCookies((await isolated.storageState()).cookies);
-            return response;
-          } catch (error) {
-            await isolated.dispose();
-            requestContexts.delete(isolated);
-            throw error;
+            return await work;
+          } finally {
+            active.delete(work);
           }
         };
       },
     });
   if (requestBoundary)
     Object.defineProperty(context, "request", { value: requestBoundary });
-  const active = new Set<Promise<void>>();
-  const failures: unknown[] = [];
-  let draining = false;
   const handle = async (route: Route) => {
     const request = route.request();
     const url = new URL(request.url());
