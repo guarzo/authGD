@@ -1,5 +1,13 @@
 import { readFileSync } from "node:fs";
-import { test as base, expect, type BrowserContext, type Route } from "@playwright/test";
+import {
+  request as playwrightRequest,
+  test as base,
+  expect,
+  type APIRequestContext,
+  type APIResponse,
+  type BrowserContext,
+  type Route,
+} from "@playwright/test";
 import { BASE_URL, FLEET_INTEGRATIONS, WORKTREE_ROOT } from "./env";
 import { fleetClient, type FixtureConnection, type FleetClient } from "./fleet-fixtures";
 import { FLEET_CONNECTION_FILE } from "./fleet-server";
@@ -24,12 +32,96 @@ export async function disposeFleetResources(disposers: Array<() => Promise<void>
   if (failures.length) throw new AggregateError(failures, "[fleet-e2e] cleanup failed");
 }
 
+type RequestMethod = "delete" | "fetch" | "get" | "head" | "patch" | "post" | "put";
+const requestMethods = new Set<RequestMethod>([
+  "delete",
+  "fetch",
+  "get",
+  "head",
+  "patch",
+  "post",
+  "put",
+]);
+
+function invokeRequest(
+  request: APIRequestContext,
+  method: RequestMethod,
+  args: unknown[],
+): Promise<APIResponse> {
+  switch (method) {
+    case "delete":
+      return request.delete(...(args as Parameters<APIRequestContext["delete"]>));
+    case "fetch":
+      return request.fetch(...(args as Parameters<APIRequestContext["fetch"]>));
+    case "get":
+      return request.get(...(args as Parameters<APIRequestContext["get"]>));
+    case "head":
+      return request.head(...(args as Parameters<APIRequestContext["head"]>));
+    case "patch":
+      return request.patch(...(args as Parameters<APIRequestContext["patch"]>));
+    case "post":
+      return request.post(...(args as Parameters<APIRequestContext["post"]>));
+    case "put":
+      return request.put(...(args as Parameters<APIRequestContext["put"]>));
+  }
+}
+
 /** Install before creating pages. The context must also use the fixture proxy. */
 export async function installFleetBrowserBoundary(
   context: BrowserContext,
   client: FleetClient,
 ) {
   const appUrl = client.connection.appUrl;
+  const originalRequest = context.request as APIRequestContext | undefined;
+  const requestContexts = new Set<APIRequestContext>();
+  const requestBoundary =
+    originalRequest &&
+    new Proxy(originalRequest, {
+      get(target, property, receiver) {
+        if (
+          typeof property !== "string" ||
+          !requestMethods.has(property as RequestMethod)
+        ) {
+          const value = Reflect.get(target, property, receiver) as unknown;
+          return typeof value === "function"
+            ? (...args: unknown[]): unknown =>
+                Reflect.apply(value, target, args) as unknown
+            : value;
+        }
+        const method = property as RequestMethod;
+        return async (...args: unknown[]): Promise<APIResponse> => {
+          const raw = args[0];
+          const url =
+            typeof raw === "string" || raw instanceof URL
+              ? new URL(String(raw), appUrl)
+              : undefined;
+          if (!url) return invokeRequest(target, method, args);
+          const isolated = await playwrightRequest.newContext({
+            storageState: await context.storageState(),
+            ...(url.origin === appUrl
+              ? {}
+              : {
+                  proxy: {
+                    server: client.connection.url,
+                    bypass: "<-loopback>",
+                  },
+                }),
+          });
+          requestContexts.add(isolated);
+          try {
+            const response = await invokeRequest(isolated, method, args);
+            await context.addCookies((await isolated.storageState()).cookies);
+            return response;
+          } catch (error) {
+            await isolated.dispose();
+            requestContexts.delete(isolated);
+            throw error;
+          }
+        };
+      },
+    });
+  if (requestBoundary)
+    Object.defineProperty(context, "request", { value: requestBoundary });
   const active = new Set<Promise<void>>();
   const failures: unknown[] = [];
   let draining = false;
@@ -155,6 +247,8 @@ export async function installFleetBrowserBoundary(
   return async () => {
     draining = true;
     await Promise.all(active);
+    for (const request of requestContexts) await request.dispose();
+    requestContexts.clear();
     if (failures.length)
       throw new AggregateError(failures, "[fleet-e2e] browser boundary failed");
   };
@@ -179,18 +273,16 @@ async function ownedClient() {
 export const test = base.extend<{ fleet: FleetClient }>({
   contextOptions: async ({ contextOptions }, use) => {
     const client = await ownedClient();
-    const app = new URL(client.connection.appUrl);
     await use({
       ...contextOptions,
       serviceWorkers: "block",
-      // Keep the fixture proxy as the external-egress backstop, but do not
-      // tunnel the owned app origin through its CONNECT hop. Chromium's
-      // `<-loopback>` directive does the opposite and made API/route requests
-      // reset before they reached the owned TLS relay's HTTP handler. Match
-      // the exact ports so other loopback destinations still reach the ledger.
+      // Browser requests are denied at the route boundary, so loopback may
+      // bypass the fixture proxy and avoid the reset-prone CONNECT hop. The
+      // APIRequestContext boundary below separates the owned app from all
+      // other origins without relying on Playwright's hostname-only bypass.
       proxy: {
         server: client.connection.url,
-        bypass: `${app.host},127.0.0.1:${app.port}`,
+        bypass: "localhost,127.0.0.1",
       },
     });
   },
