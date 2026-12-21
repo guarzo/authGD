@@ -179,16 +179,18 @@ async function ownedClient() {
 export const test = base.extend<{ fleet: FleetClient }>({
   contextOptions: async ({ contextOptions }, use) => {
     const client = await ownedClient();
+    const app = new URL(client.connection.appUrl);
     await use({
       ...contextOptions,
       serviceWorkers: "block",
       // Keep the fixture proxy as the external-egress backstop, but do not
-      // tunnel owned app traffic through its CONNECT hop. Chromium's
+      // tunnel the owned app origin through its CONNECT hop. Chromium's
       // `<-loopback>` directive does the opposite and made API/route requests
-      // reset before they reached the owned TLS relay's HTTP handler.
+      // reset before they reached the owned TLS relay's HTTP handler. Match
+      // the exact ports so other loopback destinations still reach the ledger.
       proxy: {
         server: client.connection.url,
-        bypass: "localhost,127.0.0.1",
+        bypass: `${app.host},127.0.0.1:${app.port}`,
       },
     });
   },
