@@ -6,18 +6,12 @@ import { http, HttpResponse, passthrough } from "msw";
 import { setupServer } from "msw/node";
 import { fleetClient, safeDestination } from "./fleet-fixtures";
 import {
-  announceFleetDiagnostics,
-  fleetDiagnostic,
-  logFleetDiagnostic,
-} from "./fleet-diagnostics";
-import {
   assertFleetDatabaseUrl,
   assertFleetEnvironment,
   fleetFontWorkerPort,
 } from "./fleet-server";
 
 export async function installFleetInterception() {
-  announceFleetDiagnostics("next-server");
   const connection = assertFleetEnvironment(process.env);
   const client = fleetClient(connection);
   const db = assertFleetDatabaseUrl(process.env.DATABASE_URL!);
@@ -95,24 +89,15 @@ export async function installFleetInterception() {
         url.origin === "https://login.eveonline.com" ||
         url.origin === "https://esi.evetech.net"
       ) {
-        let response;
-        try {
-          response = await client.provider({
-            url: request.url,
-            method: request.method,
-            headers: Object.fromEntries(request.headers),
-            body:
-              request.method === "GET" || request.method === "HEAD"
-                ? undefined
-                : await request.text(),
-          });
-        } catch (error) {
-          logFleetDiagnostic("next.provider.error", {
-            path: url.pathname,
-            error: fleetDiagnostic(error),
-          });
-          throw error;
-        }
+        const response = await client.provider({
+          url: request.url,
+          method: request.method,
+          headers: Object.fromEntries(request.headers),
+          body:
+            request.method === "GET" || request.method === "HEAD"
+              ? undefined
+              : await request.text(),
+        });
         return new HttpResponse(JSON.stringify(response.body), {
           status: response.status,
           headers: { "content-type": "application/json", ...response.headers },

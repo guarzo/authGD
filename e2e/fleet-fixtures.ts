@@ -4,11 +4,6 @@ import { createServer, request as httpRequest, type IncomingMessage } from "node
 import { connect, type Socket } from "node:net";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
-import {
-  announceFleetDiagnostics,
-  fleetDiagnostic,
-  logFleetDiagnostic,
-} from "./fleet-diagnostics";
 
 // Healthy live source responses and actual authorization refusals carry a known
 // budget. Fixed-header scenarios remain exact, including an absent pair.
@@ -116,29 +111,20 @@ function localOrigin(raw: string): URL {
 export function fleetClient(connection: FixtureConnection) {
   localOrigin(connection.url);
   async function call<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-    let res: Response;
-    try {
-      res = await fetch(`${connection.url}/${path}`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${connection.token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(body ?? {}),
-        // Next keeps its own request budget. Fixture holds deliberately remain
-        // visible until release/close, even after the app aborts; this independent
-        // ceiling keeps a broken control channel from hanging the test runner.
-        signal: signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
-          : AbortSignal.timeout(30_000),
-      });
-    } catch (error) {
-      logFleetDiagnostic("fixture.control.error", {
-        path,
-        error: fleetDiagnostic(error),
-      });
-      throw error;
-    }
+    const res = await fetch(`${connection.url}/${path}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${connection.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body ?? {}),
+      // Next keeps its own request budget. Fixture holds deliberately remain
+      // visible until release/close, even after the app aborts; this independent
+      // ceiling keeps a broken control channel from hanging the test runner.
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+        : AbortSignal.timeout(30_000),
+    });
     if (!res.ok) throw new Error(`[fleet-e2e] ${path}: ${await res.text()}`);
     return (await res.json()) as T;
   }
@@ -199,7 +185,6 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
 
 /** Test-owned state only: no production endpoints and no provider passthrough. */
 export async function startFleetFixtures(input: { appUrl: string; worktree: string }) {
-  announceFleetDiagnostics("fixture-server");
   const app = new URL(input.appUrl);
   if (
     !["http:", "https:"].includes(app.protocol) ||
@@ -563,19 +548,11 @@ export async function startFleetFixtures(input: { appUrl: string; worktree: stri
           .end(error instanceof Error ? error.message : "fixture failure");
     });
   });
-  let fixtureSocket = 0;
-  const fixtureSocketIds = new WeakMap<object, number>();
   server.on("connection", (socket) => {
-    const id = ++fixtureSocket;
-    fixtureSocketIds.set(socket, id);
     sockets.add(socket);
-    socket.on("error", (error) =>
-      logFleetDiagnostic("fixture.socket.error", { id, error: fleetDiagnostic(error) }),
-    );
     socket.on("close", () => sockets.delete(socket));
   });
   server.on("connect", (req, socket, head) => {
-    const id = fixtureSocketIds.get(socket);
     // Playwright's APIRequestContext tunnels even plain HTTP through CONNECT.
     // Only the exact owned app socket is allowed; this is NOT a TLS passthrough
     // to EVE or a general-purpose proxy.
@@ -585,20 +562,8 @@ export async function startFleetFixtures(input: { appUrl: string; worktree: stri
         if (head.length) upstream.write(head);
         socket.pipe(upstream).pipe(socket);
       });
-      upstream.on("error", (error) => {
-        logFleetDiagnostic("fixture.connect.backend-error", {
-          id,
-          error: fleetDiagnostic(error),
-        });
-        socket.destroy();
-      });
-      socket.on("error", (error) => {
-        logFleetDiagnostic("fixture.connect.client-error", {
-          id,
-          error: fleetDiagnostic(error),
-        });
-        upstream.destroy();
-      });
+      upstream.on("error", () => socket.destroy());
+      socket.on("error", () => upstream.destroy());
       socket.on("close", () => upstream.destroy());
       return;
     }

@@ -19,11 +19,6 @@ import { createServer } from "node:https";
 import type { Socket } from "node:net";
 import { join } from "node:path";
 import { WORKTREE_ROOT } from "./env";
-import {
-  announceFleetDiagnostics,
-  fleetDiagnostic,
-  logFleetDiagnostic,
-} from "./fleet-diagnostics";
 
 /** Owns only new files. Never import into a real browser/user/system trust store. */
 export function createFleetTrust() {
@@ -152,7 +147,6 @@ export async function startFleetTls(input: {
     signal: AbortSignal,
   ) => Promise<{ mode: "normal" | "capture" | "replay" | "disconnect" }>;
 }) {
-  announceFleetDiagnostics("tls-relay");
   const origin = new URL(input.appUrl);
   const upstream = new URL(input.upstreamUrl);
   if (
@@ -168,9 +162,6 @@ export async function startFleetTls(input: {
   )
     throw new Error("[fleet-e2e] TLS requires distinct fixed owned loopback listeners");
   const sockets = new Set<Socket>();
-  const socketIds = new WeakMap<Socket, number>();
-  let socketSerial = 0;
-  let requestSerial = 0;
   let closed = false;
   let closing: Promise<void> | undefined;
   const admissions = new Set<AbortController>();
@@ -183,37 +174,13 @@ export async function startFleetTls(input: {
     return peer;
   }
   const cached = new Map<string, { headers: IncomingHttpHeaders; body: Buffer }>();
-  async function handle(
-    req: IncomingMessage,
-    res: ServerResponse,
-    signal: AbortSignal,
-    requestId: number,
-  ) {
-    logFleetDiagnostic(
-      "tls.request.start",
-      {
-        requestId,
-        method: req.method,
-        path: new URL(req.url ?? "/", origin).pathname,
-        socketId: socketIds.get(req.socket),
-      },
-      false,
-    );
+  async function handle(req: IncomingMessage, res: ServerResponse, signal: AbortSignal) {
     const fleetRequest = req.url?.startsWith("/api/fleet/v1/");
     const mode =
       fleetRequest && input.relayMode ? (await input.relayMode(signal)).mode : "normal";
     // A request admitted before close can resume AFTER close. Never create a
     // backend socket then, nor after a disconnected client abandoned its wait.
-    if (closed || signal.aborted || req.socket.destroyed || res.destroyed) {
-      logFleetDiagnostic("tls.request.aborted-before-backend", {
-        requestId,
-        closed,
-        signalAborted: signal.aborted,
-        requestSocketDestroyed: req.socket.destroyed,
-        responseDestroyed: res.destroyed,
-      });
-      return;
-    }
+    if (closed || signal.aborted || req.socket.destroyed || res.destroyed) return;
     if (mode === "normal") cached.clear();
     if (mode === "disconnect") {
       req.socket.destroy();
@@ -238,15 +205,6 @@ export async function startFleetTls(input: {
           agent: false,
         },
         (response) => {
-          response.on("aborted", () =>
-            logFleetDiagnostic("tls.backend.response-aborted", { requestId }),
-          );
-          response.on("error", (error) =>
-            logFleetDiagnostic("tls.backend.response-error", {
-              requestId,
-              error: fleetDiagnostic(error),
-            }),
-          );
           // Node's header representation retains Set-Cookie as an array.
           res.writeHead(response.statusCode ?? 502, response.headers);
           if (snapshot && mode === "capture" && response.statusCode === 200) {
@@ -273,26 +231,12 @@ export async function startFleetTls(input: {
         },
       ),
     );
-    peer.on("error", (error) => {
-      logFleetDiagnostic("tls.backend.error", {
-        requestId,
-        error: fleetDiagnostic(error),
-      });
+    peer.on("error", () => {
       if (!res.headersSent) res.writeHead(502);
       res.end();
     });
-    req.on("aborted", () => {
-      logFleetDiagnostic("tls.client.request-aborted", { requestId });
-      peer.destroy();
-    });
-    res.on("close", () => {
-      if (!res.writableFinished)
-        logFleetDiagnostic("tls.client.response-close", {
-          requestId,
-          beforeFinish: true,
-        });
-      peer.destroy();
-    });
+    req.on("aborted", () => peer.destroy());
+    res.on("close", () => peer.destroy());
     const settled = new Promise<void>((resolve) => peer.once("close", resolve));
     req.pipe(peer);
     await settled;
@@ -301,13 +245,9 @@ export async function startFleetTls(input: {
     { cert: readFileSync(input.cert), key: readFileSync(input.key) },
     (req, res) => {
       if (closed) {
-        logFleetDiagnostic("tls.request.refused-closed", {
-          path: new URL(req.url ?? "/", origin).pathname,
-        });
         res.destroy();
         return;
       }
-      const requestId = ++requestSerial;
       const admission = new AbortController();
       admissions.add(admission);
       // Wire cancellation BEFORE the mode await, including a normally-ended
@@ -315,7 +255,7 @@ export async function startFleetTls(input: {
       const cancel = () => admission.abort();
       req.once("aborted", cancel);
       res.once("close", cancel);
-      const handler = handle(req, res, admission.signal, requestId)
+      const handler = handle(req, res, admission.signal)
         .catch((error) => {
           if (!admission.signal.aborted) failures.push(error);
           res.destroy();
@@ -330,18 +270,10 @@ export async function startFleetTls(input: {
     },
   );
   const track = (socket: Socket) => {
-    const id = ++socketSerial;
-    socketIds.set(socket, id);
     sockets.add(socket);
-    socket.on("error", (error) =>
-      logFleetDiagnostic("tls.socket.error", { id, error: fleetDiagnostic(error) }),
-    );
     socket.on("close", () => sockets.delete(socket));
   };
   server.on("connection", track);
-  server.on("tlsClientError", (error) =>
-    logFleetDiagnostic("tls.handshake.error", { error: fleetDiagnostic(error) }),
-  );
   server.on("upgrade", (req, socket, head) => {
     if (
       closed ||

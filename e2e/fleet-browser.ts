@@ -3,11 +3,6 @@ import { test as base, expect, type BrowserContext, type Route } from "@playwrig
 import { BASE_URL, FLEET_INTEGRATIONS, WORKTREE_ROOT } from "./env";
 import { fleetClient, type FixtureConnection, type FleetClient } from "./fleet-fixtures";
 import { FLEET_CONNECTION_FILE } from "./fleet-server";
-import {
-  announceFleetDiagnostics,
-  fleetDiagnostic,
-  logFleetDiagnostic,
-} from "./fleet-diagnostics";
 
 function escapeHtml(value: string): string {
   return value.replace(
@@ -34,7 +29,6 @@ export async function installFleetBrowserBoundary(
   context: BrowserContext,
   client: FleetClient,
 ) {
-  announceFleetDiagnostics("playwright");
   const appUrl = client.connection.appUrl;
   const active = new Set<Promise<void>>();
   const failures: unknown[] = [];
@@ -49,17 +43,7 @@ export async function installFleetBrowserBoundary(
       }
       // Routing alone doesn't cover redirects. Inspect without following, then
       // fulfill the ORIGINAL app response (including real action POST bodies).
-      let response;
-      try {
-        response = await route.fetch({ maxRedirects: 0, timeout: 0 });
-      } catch (error) {
-        logFleetDiagnostic("browser.route-fetch.error", {
-          method: request.method(),
-          path: url.pathname,
-          error: fleetDiagnostic(error),
-        });
-        throw error;
-      }
+      const response = await route.fetch({ maxRedirects: 0, timeout: 0 });
       const location = response.headers().location;
       if (location) {
         const target = new URL(location, url);
@@ -198,6 +182,10 @@ export const test = base.extend<{ fleet: FleetClient }>({
     await use({
       ...contextOptions,
       serviceWorkers: "block",
+      // Keep the fixture proxy as the external-egress backstop, but do not
+      // tunnel owned app traffic through its CONNECT hop. Chromium's
+      // `<-loopback>` directive does the opposite and made API/route requests
+      // reset before they reached the owned TLS relay's HTTP handler.
       proxy: {
         server: client.connection.url,
         bypass: "localhost,127.0.0.1",
