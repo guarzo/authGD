@@ -16,6 +16,7 @@ import {
 } from "./env";
 import { startFleetFixtures, type FixtureConnection } from "./fleet-fixtures";
 import { startFleetTls } from "./fleet-tls";
+import { announceFleetDiagnostics, logFleetDiagnostic } from "./fleet-diagnostics";
 
 export const FLEET_CONNECTION_FILE = join(WORKTREE_ROOT, "tmp/e2e/fleet-connection.json");
 const preload = join(WORKTREE_ROOT, "tmp/e2e/fleet-preload.mjs");
@@ -301,6 +302,7 @@ export async function startFleetServer(input: {
   tls?: { cert: string; key: string };
   signal?: AbortSignal;
 }) {
+  announceFleetDiagnostics("fleet-server");
   input.signal?.throwIfAborted();
   assertNoDotenv();
   assertFleetDatabaseUrl(input.databaseUrl);
@@ -400,6 +402,13 @@ export async function startFleetServer(input: {
     child.on("error", (error) => {
       spawnError = error;
     });
+    child.on("exit", (code, signal) =>
+      logFleetDiagnostic("next-child.exit", {
+        childPid: child?.pid,
+        code,
+        signal,
+      }),
+    );
     const deadline = Date.now() + 50_000;
     while (true) {
       input.signal?.throwIfAborted();

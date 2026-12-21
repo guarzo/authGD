@@ -3,6 +3,11 @@ import { test as base, expect, type BrowserContext, type Route } from "@playwrig
 import { BASE_URL, FLEET_INTEGRATIONS, WORKTREE_ROOT } from "./env";
 import { fleetClient, type FixtureConnection, type FleetClient } from "./fleet-fixtures";
 import { FLEET_CONNECTION_FILE } from "./fleet-server";
+import {
+  announceFleetDiagnostics,
+  fleetDiagnostic,
+  logFleetDiagnostic,
+} from "./fleet-diagnostics";
 
 function escapeHtml(value: string): string {
   return value.replace(
@@ -29,6 +34,7 @@ export async function installFleetBrowserBoundary(
   context: BrowserContext,
   client: FleetClient,
 ) {
+  announceFleetDiagnostics("playwright");
   const appUrl = client.connection.appUrl;
   const active = new Set<Promise<void>>();
   const failures: unknown[] = [];
@@ -43,7 +49,17 @@ export async function installFleetBrowserBoundary(
       }
       // Routing alone doesn't cover redirects. Inspect without following, then
       // fulfill the ORIGINAL app response (including real action POST bodies).
-      const response = await route.fetch({ maxRedirects: 0, timeout: 0 });
+      let response;
+      try {
+        response = await route.fetch({ maxRedirects: 0, timeout: 0 });
+      } catch (error) {
+        logFleetDiagnostic("browser.route-fetch.error", {
+          method: request.method(),
+          path: url.pathname,
+          error: fleetDiagnostic(error),
+        });
+        throw error;
+      }
       const location = response.headers().location;
       if (location) {
         const target = new URL(location, url);
