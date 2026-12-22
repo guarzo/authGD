@@ -154,7 +154,12 @@ export async function installFleetBrowserBoundary(
             if (!url)
               throw new Error("[fleet-e2e] context.request requires a URL string or URL");
             const owned = url.origin === appUrl;
-            if (!owned && ["localhost", "127.0.0.1", "::1"].includes(url.hostname)) {
+            // URL.hostname keeps brackets around IPv6 literals.
+            const hostname = url.hostname.replace(/^\[|\]$/g, "");
+            if (
+              !owned &&
+              ["localhost", "127.0.0.1", "::1", "::ffff:7f00:1"].includes(hostname)
+            ) {
               await client.violation("browser-proxy", url.href);
               throw new Error("[fleet-e2e] refused unowned loopback request");
             }
