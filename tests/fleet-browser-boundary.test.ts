@@ -1,11 +1,116 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
-import type { BrowserContext, WebSocketRoute } from "@playwright/test";
+import {
+  request as playwrightRequest,
+  type APIRequestContext,
+  type APIResponse,
+  type BrowserContext,
+  type WebSocketRoute,
+} from "@playwright/test";
 import { afterEach, expect, it, vi } from "vitest";
 import { disposeFleetResources, installFleetBrowserBoundary } from "../e2e/fleet-browser";
 import { fleetClient } from "../e2e/fleet-fixtures";
 
 const disposers: Array<() => Promise<void>> = [];
+
+it("owns API requests without weakening loopback or redirect guards", async () => {
+  const client = fleetClient({
+    url: "http://127.0.0.1:3988",
+    token: "synthetic-control-token",
+    worktree: "synthetic-worktree",
+    appUrl: "https://localhost:3987",
+  });
+  const added: unknown[] = [];
+  const cleared: unknown[] = [];
+  const calls: unknown[][] = [];
+  const responses = [
+    {
+      status: () => 302,
+      ok: () => false,
+      headers: () => ({ location: "/done?from=app" }),
+      headersArray: () => [{ name: "set-cookie", value: "session=fresh; Path=/" }],
+    },
+    {
+      status: () => 200,
+      ok: () => true,
+      headers: () => ({}),
+      headersArray: () => [],
+      json: async () => ({ ready: true }),
+    },
+    {
+      status: () => 200,
+      ok: () => true,
+      headers: () => ({}),
+      headersArray: () => [
+        { name: "set-cookie", value: "session=gone; Max-Age=-1; Path=/" },
+      ],
+    },
+  ] as unknown as APIResponse[];
+  const send = vi.fn(async (...args: unknown[]) => {
+    calls.push(args);
+    return responses.shift()!;
+  });
+  const isolated = {
+    get: send,
+    fetch: send,
+    storageState: async () => ({
+      cookies: [
+        {
+          name: "session",
+          value: "fresh",
+          domain: "localhost",
+          path: "/",
+          expires: -1,
+          httpOnly: true,
+          secure: true,
+          sameSite: "Lax",
+        },
+      ],
+      origins: [],
+    }),
+    dispose: vi.fn(async () => {}),
+  } as unknown as APIRequestContext;
+  const create = vi.spyOn(playwrightRequest, "newContext").mockResolvedValue(isolated);
+  const violation = vi.spyOn(client, "violation").mockResolvedValue(undefined);
+  const originalRequest = {
+    get: vi.fn(),
+  } as unknown as APIRequestContext;
+  const context = {
+    request: originalRequest,
+    storageState: async () => ({ cookies: [], origins: [] }),
+    addCookies: async (cookies: unknown[]) => added.push(cookies),
+    clearCookies: async (filter: unknown) => cleared.push(filter),
+    route: async () => {},
+    routeWebSocket: async () => {},
+  } as unknown as BrowserContext;
+  const drain = await installFleetBrowserBoundary(context, client);
+
+  const response = await context.request.get("/start", {
+    maxRedirects: 1,
+    params: { probe: "initial" },
+  });
+  expect(await response.json()).toEqual({ ready: true });
+  expect(calls.map(([url, options]) => [url, options])).toEqual([
+    ["https://localhost:3987/start", expect.objectContaining({ maxRedirects: 0 })],
+    [
+      "https://localhost:3987/done?from=app",
+      expect.not.objectContaining({ params: expect.anything() }),
+    ],
+  ]);
+  expect(added).toContainEqual([
+    expect.objectContaining({ name: "session", value: "fresh" }),
+  ]);
+  await context.request.get("/expire");
+  expect(cleared).toContainEqual(expect.objectContaining({ name: "session" }));
+  await expect(context.request.fetch({} as never)).rejects.toThrow(/URL string or URL/);
+  await expect(context.request.get("http://127.0.0.1:3999/other")).rejects.toThrow(
+    /unowned loopback/,
+  );
+  expect(violation).toHaveBeenCalledWith("browser-proxy", "http://127.0.0.1:3999/other");
+  expect(create).toHaveBeenCalledTimes(2);
+  await drain();
+  await expect(context.request.get("/late")).rejects.toThrow(/draining/);
+});
 afterEach(async () => {
   vi.restoreAllMocks();
   for (const dispose of disposers.splice(0).reverse()) await dispose();

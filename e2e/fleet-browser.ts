@@ -97,8 +97,9 @@ async function syncResponseCookies(
         return [key.toLowerCase(), value];
       }),
     );
+    const maxAge = values.get("max-age");
     const expired =
-      values.get("max-age") === "0" ||
+      (maxAge !== undefined && /^-?\d+$/.test(maxAge) && Number(maxAge) <= 0) ||
       (values.has("expires") && Date.parse(values.get("expires")!) <= Date.now());
     if (expired) {
       await context.clearCookies({
@@ -108,8 +109,12 @@ async function syncResponseCookies(
       });
     }
   }
+  if (!setCookies.length) return;
+  const changed = new Set(
+    setCookies.map((header) => header.slice(0, header.indexOf("=")).trim()),
+  );
   const state = await request.storageState({ indexedDB: false });
-  await context.addCookies(state.cookies);
+  await context.addCookies(state.cookies.filter(({ name }) => changed.has(name)));
 }
 
 /** Install before creating pages. The context must also use the fixture proxy. */
@@ -146,7 +151,8 @@ export async function installFleetBrowserBoundary(
               typeof raw === "string" || raw instanceof URL
                 ? new URL(String(raw), appUrl)
                 : undefined;
-            if (!url) return invokeRequest(target, initialMethod, initialArgs);
+            if (!url)
+              throw new Error("[fleet-e2e] context.request requires a URL string or URL");
             const owned = url.origin === appUrl;
             if (!owned && ["localhost", "127.0.0.1", "::1"].includes(url.hostname)) {
               await client.violation("browser-proxy", url.href);
@@ -188,13 +194,18 @@ export async function installFleetBrowserBoundary(
                 const location = response.headers().location;
                 const isRedirect =
                   !!location && response.status() >= 300 && response.status() < 400;
-                if (!isRedirect || redirects === maxRedirects) {
-                  if (failOnStatusCode && !response.ok())
+                if (!isRedirect || maxRedirects === 0) {
+                  if (
+                    failOnStatusCode &&
+                    (response.status() < 200 || response.status() >= 400)
+                  )
                     throw new Error(
                       `[fleet-e2e] ${httpMethod} ${currentUrl.href}: unexpected HTTP ${response.status()}`,
                     );
                   return response;
                 }
+                if (redirects === maxRedirects)
+                  throw new Error("[fleet-e2e] API redirect limit exceeded");
                 const targetUrl = new URL(location, currentUrl);
                 if (targetUrl.origin !== appUrl) {
                   await client.violation("browser-redirect", targetUrl.href);
@@ -407,8 +418,8 @@ export const test = base.extend<{ fleet: FleetClient }>({
       serviceWorkers: "block",
       // Browser requests are denied at the route boundary, so loopback may
       // bypass the fixture proxy and avoid the reset-prone CONNECT hop. The
-      // APIRequestContext boundary below separates the owned app from all
-      // other origins without relying on Playwright's hostname-only bypass.
+      // APIRequestContext wrapper above refuses unowned loopback before I/O
+      // and checks every redirect without relying on hostname-only bypass.
       proxy: {
         server: client.connection.url,
         bypass: "localhost,127.0.0.1",
