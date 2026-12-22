@@ -107,6 +107,17 @@ it("owns API requests without weakening loopback or redirect guards", async () =
     /unowned loopback/,
   );
   expect(violation).toHaveBeenCalledWith("browser-proxy", "http://127.0.0.1:3999/other");
+  await expect(context.request.get("http://[::1]:3999/other")).rejects.toThrow(
+    /unowned loopback/,
+  );
+  expect(violation).toHaveBeenCalledWith("browser-proxy", "http://[::1]:3999/other");
+  await expect(
+    context.request.get("http://[::ffff:127.0.0.1]:3999/other"),
+  ).rejects.toThrow(/unowned loopback/);
+  expect(violation).toHaveBeenCalledWith(
+    "browser-proxy",
+    "http://[::ffff:7f00:1]:3999/other",
+  );
   expect(create).toHaveBeenCalledTimes(2);
   await drain();
   await expect(context.request.get("/late")).rejects.toThrow(/draining/);
