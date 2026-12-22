@@ -110,6 +110,31 @@ it("owns API requests without weakening loopback or redirect guards", async () =
   expect(create).toHaveBeenCalledTimes(2);
   await drain();
   await expect(context.request.get("/late")).rejects.toThrow(/draining/);
+
+  const requestFailure = new Error("request failed");
+  const disposeFailure = new Error("dispose failed");
+  const failing = {
+    get: vi.fn(async () => {
+      throw requestFailure;
+    }),
+    storageState: async () => ({ cookies: [], origins: [] }),
+    dispose: vi.fn(async () => {
+      throw disposeFailure;
+    }),
+  } as unknown as APIRequestContext;
+  create.mockResolvedValueOnce(failing);
+  const failingContext = {
+    request: { get: vi.fn() } as unknown as APIRequestContext,
+    storageState: async () => ({ cookies: [], origins: [] }),
+    addCookies: async () => {},
+    clearCookies: async () => {},
+    route: async () => {},
+    routeWebSocket: async () => {},
+  } as unknown as BrowserContext;
+  await installFleetBrowserBoundary(failingContext, client);
+  await expect(failingContext.request.get("/fail")).rejects.toMatchObject({
+    errors: [requestFailure, disposeFailure],
+  });
 });
 afterEach(async () => {
   vi.restoreAllMocks();

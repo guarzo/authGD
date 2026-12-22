@@ -241,8 +241,15 @@ export async function installFleetBrowserBoundary(
               }
               throw new Error("[fleet-e2e] API redirect limit exceeded");
             } catch (error) {
-              await isolated.dispose();
               requestContexts.delete(isolated);
+              try {
+                await isolated.dispose();
+              } catch (disposeError) {
+                throw new AggregateError(
+                  [error, disposeError],
+                  "[fleet-e2e] request and disposal failed",
+                );
+              }
               throw error;
             }
           })();
