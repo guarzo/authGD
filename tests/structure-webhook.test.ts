@@ -48,11 +48,7 @@ describe("postStructureWebhook", () => {
   it("throws when no webhook is configured, rather than silently succeeding", async () => {
     const fetchImpl = vi.fn();
     await expect(
-      postStructureWebhook(
-        cfgWith({}),
-        SAMPLE_EMBED,
-        fetchImpl as unknown as typeof fetch,
-      ),
+      postStructureWebhook(cfgWith({}), SAMPLE_EMBED, fetchImpl),
     ).rejects.toThrow(/not configured/i);
     expect(fetchImpl).not.toHaveBeenCalled();
   });

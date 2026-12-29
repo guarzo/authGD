@@ -73,7 +73,7 @@ describe("SYNC_MODE config", () => {
       ESI_CONTACT: "ops@example.com",
       SYNC_MODE: "live",
     };
-    expect(() => loadConfig(rest as NodeJS.ProcessEnv)).toThrow(/SYNC_MODE/);
+    expect(() => loadConfig(rest)).toThrow(/SYNC_MODE/);
   });
 
   it("rejects a value that is neither live nor dry-run", () => {
@@ -222,7 +222,7 @@ describe("ops webhook guard", () => {
   it("postOpsWebhookOrThrow RESOLVES when suppressed — throwing would make the dead-letter handler retry forever", async () => {
     const fetchImpl = vi.fn(async () => new Response(null, { status: 204 }));
     await expect(
-      postOpsWebhookOrThrow(dryCfg, "alert", fetchImpl as unknown as typeof fetch),
+      postOpsWebhookOrThrow(dryCfg, "alert", fetchImpl),
     ).resolves.toBeUndefined();
     expect(fetchImpl).not.toHaveBeenCalled();
   });

@@ -40,7 +40,7 @@ describe("safe retry/cache boundaries", () => {
     [{ "cache-control": "max-age=999999999999999999999999999999999999" }, null],
     [{ "retry-after": "172800" }, 86_400_000],
   ])("returns only bounded timing for %j", (headers, delta) => {
-    expect(upstreamRetryAt(new Headers(headers as Record<string, string>), now)).toBe(
+    expect(upstreamRetryAt(new Headers(headers), now)).toBe(
       delta === null ? null : now + delta,
     );
   });
